@@ -272,20 +272,21 @@ public enum AIService {
         return (fact.isEmpty ? nil : fact, stripped)
     }
 
-    private static let feelingMarkerPattern = #"\[\[CLIPPY_FEEL:([^\]]*)\]\]"#
+    private static let feelingMarkerPattern = #"\[\[CLIPPY_FEEL:([^\]]*)\]\]|\[\[CLIPPY_(NEUTRAL|HAPPY|EXCITED|CURIOUS|CONFUSED|SAD|SURPRISED|PROUD)\]\]"#
 
     /// Splits the model's chosen reaction off a reply. Like the memory
     /// marker, every occurrence is removed even when the feeling itself is
     /// unknown, so a made-up emotion never leaks into the balloon.
     public static func extractFeeling(from response: String) -> (feeling: ClippyFeeling?, response: String) {
-        guard let regex = try? NSRegularExpression(pattern: feelingMarkerPattern) else {
+        guard let regex = try? NSRegularExpression(pattern: feelingMarkerPattern, options: [.caseInsensitive]) else {
             return (nil, response)
         }
         let range = NSRange(response.startIndex..., in: response)
-        guard let match = regex.firstMatch(in: response, range: range),
-              let valueRange = Range(match.range(at: 1), in: response) else {
+        guard let match = regex.firstMatch(in: response, range: range) else {
             return (nil, response)
         }
+        let valueRange = Range(match.range(at: 1), in: response) ?? Range(match.range(at: 2), in: response)
+        guard let valueRange else { return (nil, response) }
         let value = response[valueRange].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let stripped = regex.stringByReplacingMatches(in: response, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -553,6 +554,38 @@ public enum AIService {
                 attachments: attachments,
                 instructions: instructions
             )
+        case .gemini:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("Google Gemini") }
+            return try await callGemini(
+                messages: messages,
+                model: model,
+                apiKey: apiKey,
+                attachments: attachments,
+                instructions: instructions
+            )
+        case .openRouter:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("OpenRouter") }
+            return try await callOpenAICompatible(
+                messages: messages,
+                model: model,
+                baseURL: "https://openrouter.ai/api/v1",
+                apiKey: apiKey,
+                providerName: "OpenRouter",
+                extraHeaders: ["HTTP-Referer": "https://github.com/Ar9av/clippy", "X-Title": "Clippy"],
+                attachments: attachments,
+                instructions: instructions
+            )
+        case .deepSeek:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("DeepSeek") }
+            return try await callOpenAICompatible(
+                messages: messages,
+                model: model,
+                baseURL: "https://api.deepseek.com/v1",
+                apiKey: apiKey,
+                providerName: "DeepSeek",
+                attachments: attachments,
+                instructions: instructions
+            )
         case .local:
             return try await callLocal(
                 messages: messages,
@@ -601,6 +634,38 @@ public enum AIService {
                 attachments: [],
                 instructions: instruction
             )
+        case .gemini:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("Google Gemini") }
+            return try await callGemini(
+                messages: messages,
+                model: model,
+                apiKey: apiKey,
+                attachments: [],
+                instructions: instruction
+            )
+        case .openRouter:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("OpenRouter") }
+            return try await callOpenAICompatible(
+                messages: messages,
+                model: model,
+                baseURL: "https://openrouter.ai/api/v1",
+                apiKey: apiKey,
+                providerName: "OpenRouter",
+                extraHeaders: ["HTTP-Referer": "https://github.com/Ar9av/clippy", "X-Title": "Clippy"],
+                attachments: [],
+                instructions: instruction
+            )
+        case .deepSeek:
+            guard let apiKey, !apiKey.isEmpty else { throw ClippyError.missingAPIKey("DeepSeek") }
+            return try await callOpenAICompatible(
+                messages: messages,
+                model: model,
+                baseURL: "https://api.deepseek.com/v1",
+                apiKey: apiKey,
+                providerName: "DeepSeek",
+                attachments: [],
+                instructions: instruction
+            )
         case .local:
             return try await callLocal(
                 messages: messages,
@@ -616,7 +681,7 @@ public enum AIService {
         switch provider {
         case .claudeCLI: findExecutable(named: "claude") != nil
         case .codexCLI: findExecutable(named: "codex") != nil
-        case .openAI, .anthropic, .local: true
+        case .openAI, .anthropic, .gemini, .openRouter, .deepSeek, .local: true
         }
     }
 
@@ -964,6 +1029,132 @@ public enum AIService {
                 "The local server returned an unfamiliar response. Check the model name and URL in Settings."
             )
         }
+        guard !text.isEmpty else { throw ClippyError.emptyResponse }
+        return text
+    }
+
+    private static func callOpenAICompatible(
+        messages: [ChatMessage],
+        model: String,
+        baseURL: String,
+        apiKey: String,
+        providerName: String,
+        extraHeaders: [String: String] = [:],
+        attachments: [URL],
+        instructions: String
+    ) async throws -> String {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(trimmedBase)/chat/completions") else {
+            throw ClippyError.invalidResponse("\(providerName) URL is invalid.")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        for (key, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let apiMessages = APIServiceMessages.from(messages)
+        var body: [[String: Any]] = [["role": "system", "content": instructions]]
+        body += apiMessages.enumerated().map { index, message in
+            let isLatestUser = index == apiMessages.count - 1 && message.role == .user
+            if isLatestUser && !attachments.isEmpty {
+                var content: [[String: Any]] = [
+                    ["type": "text", "text": message.content + textAttachmentContents(attachments)]
+                ]
+                for attachment in attachments where isImage(attachment) {
+                    if let dataURL = imageDataURL(attachment) {
+                        content.append(["type": "image_url", "image_url": ["url": dataURL]])
+                    }
+                }
+                return ["role": "user", "content": content]
+            }
+            return [
+                "role": message.role == .user ? "user" : "assistant",
+                "content": message.content
+            ]
+        }
+        let payload: [String: Any] = [
+            "model": model,
+            "messages": body,
+            "stream": false
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validate(response: response, data: data, provider: providerName)
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let text = message["content"] as? String else {
+            throw ClippyError.invalidResponse("\(providerName) returned an unfamiliar response.")
+        }
+        guard !text.isEmpty else { throw ClippyError.emptyResponse }
+        return text
+    }
+
+    private static func callGemini(
+        messages: [ChatMessage],
+        model: String,
+        apiKey: String,
+        attachments: [URL],
+        instructions: String
+    ) async throws -> String {
+        let safeModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeModel.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(safeModel):generateContent") else {
+            throw ClippyError.invalidResponse("Gemini model name is invalid.")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+
+        let apiMessages = APIServiceMessages.from(messages)
+        let contents: [[String: Any]] = apiMessages.enumerated().map { index, message in
+            let isLatestUser = index == apiMessages.count - 1 && message.role == .user
+            var parts: [[String: Any]] = [
+                ["text": isLatestUser ? (message.content + textAttachmentContents(attachments)) : message.content]
+            ]
+            if isLatestUser {
+                for attachment in attachments where isImage(attachment) {
+                    if let data = try? Data(contentsOf: attachment) {
+                        parts.append([
+                            "inline_data": [
+                                "mime_type": mimeType(for: attachment),
+                                "data": data.base64EncodedString()
+                            ]
+                        ])
+                    }
+                }
+            }
+            return [
+                "role": message.role == .user ? "user" : "model",
+                "parts": parts
+            ]
+        }
+
+        let payload: [String: Any] = [
+            "system_instruction": ["parts": [["text": instructions]]],
+            "contents": contents
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validate(response: response, data: data, provider: "Google Gemini")
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            throw ClippyError.invalidResponse("Google Gemini returned an unfamiliar response.")
+        }
+        let text = parts.compactMap { $0["text"] as? String }.joined()
         guard !text.isEmpty else { throw ClippyError.emptyResponse }
         return text
     }

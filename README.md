@@ -70,10 +70,34 @@ classic assistant experience, minus the 90s bugs.
 4. Grant **Accessibility**, **Screen Recording**, **Microphone**, and **Input Monitoring** when asked. Without them Clippy still chats, but it cannot see the screen, insert text, or hear global push-to-talk shortcuts.
 
 Then pick how it thinks, in Settings: your existing **Claude Code** or
-**Codex** login (no extra key needed), your own **OpenAI** / **Anthropic**
-API key (stored in the macOS Keychain), or a **Local Model** — any
-OpenAI-compatible server on your Mac, like [Ollama](https://ollama.com) or
-[LM Studio](https://lmstudio.ai). Nothing leaves your machine on that path.
+**Codex** login (no extra key needed), your own **OpenAI**, **Anthropic**,
+**Google Gemini**, **OpenRouter**, or **DeepSeek** API key (stored in the macOS
+Keychain), or a **Local Model** — any OpenAI-compatible server on your Mac, like
+[Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai). Nothing leaves
+your machine on that path.
+
+## Fast Voice & Screen Engine (Windows 98 Frontend)
+
+Clippy pairs an authentic **Windows 98** desktop UI & Settings with a pure-Swift,
+low-latency voice and screen-control engine inspired by
+[Freefall](https://github.com/walidboulanouar/freefall):
+
+<p align="center">
+  <img src="Resources/clippy-chat-win98.jpg" width="420" alt="Clippy Windows 98 chat window with mode toolbar, continuous mic toggle, and live screen indicator" />
+  <img src="Resources/clippy-settings-win98.jpg" width="420" alt="Clippy Windows 98 Settings dialog" />
+</p>
+
+- **Zero-LLM instant commands (`< 1 ms`)**: Everyday commands — `"scroll down"`, `"a little more"`, `"next tab"`, `"zoom in"`, `"open Safari"`, `"open github.com"`, `"click"`, `"type hello"`, `"press cmd+t"`, `"can you hear me?"` — execute locally with no model call and no API key.
+- **Always-on continuous mic (`Right ⌘`)**: Tap **Right Command** from any app (or click the floating Win98 LED mic badge) to toggle hands-free continuous listening. Powered by pure-Swift adaptive `EnergyVAD` + on-device **Parakeet v3** (Neural Engine), **Whisper**, or **Apple Speech**, with automatic echo guard and optional wake word.
+- **Continuous change-gated screen stream**: 4 FPS `ScreenCaptureKit` stream with `256×160` luma `FrameGate`, stale-pixel protection, fail-closed `AXSecureTextField` password masking, and optional **Private App Mode** (captures only one chosen app, failing closed if it isn't running).
+- **Line-by-line SSE streaming**: Streams compact one-command-per-line instructions (`press #N`, `type #N "..."`, `click X Y`, `scroll`, `open`, `say`, `done`) over raw `URLSession.bytes` across OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, and Local models — dispatching each line the moment it arrives with no "Run plan" interruptions.
+- **Four execution modes**:
+  - **Drive** *(default)* — drives real mouse and keyboard; touching the mouse or keyboard immediately hands control back to you.
+  - **Background** — acts via Accessibility (`#N` elements & AX menu shortcuts) while your pointer stays put.
+  - **Dry-run** — previews where Clippy would act on a click-through overlay without posting input.
+  - **Guide** — explains and draws click-through Win98 callouts (`point`, `circle`, `arrow`, `highlight`), refusing every acting command.
+- **Instant interrupts & action logs**: Press **Esc twice** within 1 second from any app to stop everything immediately. Every action, voice utterance, safety verdict, and timing (`durationMs`) is logged locally to `~/Library/Application Support/Clippy/logs/actions-YYYY-MM-DD.jsonl` (openable via Settings → **Open Logs…**).
+- **Action-driven mascot animations & 5-second speech bubble**: Your chosen Office assistant (Clippy, Rocky, Merlin, Bonzi, Peedy, Rover, etc.) animates to match what it's doing (writing, clicking, pointing, listening, celebrating) and pops open a 5-second Win98 speech bubble on each reply.
 
 ## How it works
 

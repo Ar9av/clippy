@@ -433,6 +433,88 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
         }
     }
 
+    /// Transcribes a single 16 kHz mono Float32 utterance captured by
+    /// `ContinuousVoiceListener` using whichever `DictationEngine` is selected.
+    func transcribeContinuousSamples(_ samples: [Float]) async -> String? {
+        guard samples.count >= Self.minimumSpeechSamples else { return nil }
+        switch engine {
+        case .parakeet:
+            do {
+                _ = try await ensureParakeetLoaded()
+                let text = try await transcribeWithParakeet(samples)
+                return text.isEmpty ? nil : text
+            } catch {
+                return nil
+            }
+        case .whisper:
+            do {
+                _ = try await ensureWhisperLoaded()
+                let text = try await transcribeWithWhisper(samples)
+                return text.isEmpty ? nil : text
+            } catch {
+                return nil
+            }
+        case .appleSpeech:
+            return await transcribeWithAppleSpeech(samples)
+        }
+    }
+
+    private func transcribeWithAppleSpeech(_ samples: [Float]) async -> String? {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else {
+            return nil
+        }
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: DictationRecorder.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        if let channel = buffer.floatChannelData?[0] {
+            samples.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    channel.update(from: base, count: samples.count)
+                }
+            }
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        request.append(buffer)
+        request.endAudio()
+
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            var task: SFSpeechRecognitionTask?
+            task = recognizer.recognitionTask(with: request) { result, error in
+                guard !resumed else { return }
+                if let result, result.isFinal {
+                    resumed = true
+                    task?.cancel()
+                    let text = result.bestTranscription.formattedString
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    continuation.resume(returning: text.isEmpty ? nil : text)
+                } else if error != nil {
+                    resumed = true
+                    task?.cancel()
+                    continuation.resume(returning: nil)
+                }
+            }
+            // Safety timeout so an unresponsive recognizer never wedges the listener
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
+                guard !resumed else { return }
+                resumed = true
+                task?.cancel()
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
     private func ensureWhisperLoaded() async throws -> WhisperKit {
         await waitForInFlightModelLoad()
         if let whisperKit { return whisperKit }

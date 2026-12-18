@@ -1,0 +1,527 @@
+import AppKit
+import ClippyCore
+import Foundation
+
+/// A single live command row displayed in Clippy's Win98 checklist as lines
+/// stream in from the model or instant matcher.
+struct FreefallStepItem: Identifiable, Equatable {
+    let id = UUID()
+    let summary: String
+    var status: ScreenPlanStepStatus
+}
+
+/// High-risk command waiting for user approval in the Win98 confirmation bar.
+/// Counts down from 10 seconds and defaults to Cancel (fail-safe).
+struct PendingCommandConfirmation: Identifiable, Equatable {
+    let id = UUID()
+    let commandSummary: String
+    let reason: String
+    var secondsRemaining: Int
+}
+
+/// Coordinates Clippy's Freefall-style native Swift engine:
+/// 1. Sub-millisecond zero-LLM instant commands (`InstantCommandMatcher`)
+/// 2. Continuous change-gated ScreenCaptureKit frame stream (`ContinuousScreenStream`)
+/// 3. Line-by-line streaming command dispatch (`StreamingCommandClient` + `FastCommandExecutor`)
+/// 4. Esc-twice kill switch & Drive/Dry-run user takeover (`GlobalSafetyMonitor`)
+/// 5. Win98 10s countdown confirmation for consequential actions
+@MainActor
+final class FreefallEngine: ObservableObject {
+    @Published var isRunning = false
+    @Published var liveSteps: [FreefallStepItem] = []
+    @Published var pendingConfirmation: PendingCommandConfirmation?
+    @Published var statusLine: String?
+    @Published var isStreamingScreen = false
+    /// Live mascot animation driven by the currently executing Freefall action.
+    /// Automatically settles back to `nil` (default idle) once done.
+    @Published var activeActionMood: ClippyMood?
+
+    let screenStream = ContinuousScreenStream()
+    let safetyMonitor = GlobalSafetyMonitor()
+    let guideOverlay = GuideOverlayController()
+    let executor: FastCommandExecutor
+
+    private var lastScroll: InstantCommandMatcher.ScrollMemory?
+    private var tableGeneration = 0
+    private var confirmationContinuation: CheckedContinuation<Bool, Never>?
+    private var countdownTask: Task<Void, Never>?
+    private var moodResetTask: Task<Void, Never>?
+    private var runningTask: Task<Void, Never>?
+
+    var onStopRequested: ((InterruptDecision) -> Void)?
+
+    init(
+        screenAwareness: ScreenAwarenessService? = nil,
+        typingService: ScreenTypingService? = nil
+    ) {
+        self.executor = FastCommandExecutor(
+            screenAwareness: screenAwareness ?? .shared,
+            typingService: typingService ?? .shared,
+            guideOverlay: guideOverlay
+        )
+        safetyMonitor.isAgentBusy = { [weak self] in
+            guard let self else { return false }
+            // Never treat moving the mouse toward Now/Cancel as user takeover
+            // while a confirmation prompt is waiting for the user's click.
+            return self.isRunning && self.pendingConfirmation == nil
+        }
+        safetyMonitor.onDecision = { [weak self] decision in
+            guard let self else { return }
+            switch decision {
+            case .none:
+                break
+            case .singleEscape:
+                ActionLogger.shared.log(kind: "interrupt", summary: "Single Escape", status: "interrupted")
+                self.guideOverlay.clear()
+                if self.isRunning {
+                    self.stopAll(reason: "Stopped (Esc).")
+                }
+                self.onStopRequested?(.singleEscape)
+            case .killAll:
+                ActionLogger.shared.log(kind: "interrupt", summary: "Double Escape kill-all", status: "interrupted")
+                self.stopAll(reason: "Stopped everything (Esc ×2).")
+                self.onStopRequested?(.killAll)
+            case .userTakeover:
+                ActionLogger.shared.log(kind: "interrupt", summary: "User mouse/keyboard takeover", status: "interrupted")
+                self.stopAll(reason: "Paused — you took over mouse/keyboard.")
+                self.onStopRequested?(.userTakeover)
+            }
+        }
+        safetyMonitor.start()
+    }
+
+    func startScreenStreamIfPermitted(privateAppBundleID: String?) {
+        Task {
+            await screenStream.start(privateAppBundleID: privateAppBundleID)
+            isStreamingScreen = screenStream.running
+        }
+    }
+
+    func stopScreenStream() {
+        Task {
+            await screenStream.stop()
+            isStreamingScreen = false
+        }
+    }
+
+    func approveConfirmation() {
+        resolveConfirmation(approved: true)
+    }
+
+    func denyConfirmation() {
+        resolveConfirmation(approved: false)
+    }
+
+    func stopAll(reason: String? = nil) {
+        runningTask?.cancel()
+        runningTask = nil
+        resolveConfirmation(approved: false)
+        guideOverlay.clear()
+        isRunning = false
+        moodResetTask?.cancel()
+        activeActionMood = nil
+        if let reason {
+            statusLine = reason
+        }
+    }
+
+    /// Maps a `FreefallCommand` to the expressive mascot animation that best
+    /// matches what Clippy is doing (or `.idle` fallback when none applies).
+    private func setActionMood(for command: FreefallCommand) {
+        moodResetTask?.cancel()
+        switch command {
+        case .type, .typeElement:
+            activeActionMood = .action(.writing)
+        case .open:
+            activeActionMood = .action(.opening)
+        case .click, .doubleClick, .drag, .move, .pressElement, .focusElement:
+            activeActionMood = .action(.clicking)
+        case .scroll(_, _, let dx, let dy):
+            if abs(dy) >= abs(dx) {
+                activeActionMood = .pointing(dy < 0 ? .down : .up)
+            } else {
+                activeActionMood = .pointing(dx < 0 ? .right : .left)
+            }
+        case .press:
+            activeActionMood = .action(.clicking)
+        case .point, .pointElement, .circle, .arrow, .highlight:
+            activeActionMood = .pointing(.left)
+        case .say:
+            activeActionMood = .talking
+        case .done:
+            activeActionMood = .success
+        case .wait, .clearOverlay:
+            activeActionMood = .thinking
+        }
+    }
+
+    private func settleActionMoodAfter(_ seconds: TimeInterval = 2.4) {
+        moodResetTask?.cancel()
+        moodResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.activeActionMood = nil
+        }
+    }
+
+    /// Tries the zero-LLM instant command fast path (~1–20ms).
+    /// Returns a user-facing summary if matched and handled, or `nil` to fall
+    /// through to the LLM.
+    func tryInstantCommand(
+        _ text: String,
+        mode: ExecutionMode,
+        privateAppBundleID: String?,
+        onSpeak: (String) -> Void
+    ) async -> String? {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let targetApp: NSRunningApplication?
+        if let bundleID = privateAppBundleID {
+            targetApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })
+        } else if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            targetApp = front
+        } else {
+            targetApp = NSWorkspace.shared.runningApplications.first {
+                $0.activationPolicy == .regular && $0.processIdentifier != ownPID && !$0.isHidden
+            }
+        }
+        let activeApp = targetApp?.localizedName ?? ""
+        let targetPID = targetApp?.processIdentifier ?? 0
+        let instantTable = targetPID > 0
+            ? IndexedElementTable(generation: 0, appName: activeApp, pid: targetPID, elements: [])
+            : nil
+
+        let displayFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        // Convert AppKit bottom-left mouse location to top-left screen coordinates
+        let mouseAppKit = NSEvent.mouseLocation
+        let pointer = CGPoint(
+            x: mouseAppKit.x - displayFrame.origin.x,
+            y: displayFrame.maxY - mouseAppKit.y
+        )
+
+        guard let match = InstantCommandMatcher.match(
+            text,
+            appName: activeApp,
+            pointer: pointer,
+            frameSize: displayFrame.size,
+            lastScroll: lastScroll
+        ) else {
+            return nil
+        }
+
+        if let scroll = match.updatedScroll {
+            lastScroll = scroll
+        }
+
+        isRunning = true
+        liveSteps = match.commands.map { FreefallStepItem(summary: $0.displaySummary, status: .pending) }
+        defer { isRunning = false }
+
+        var outcomes: [String] = []
+        for (idx, command) in match.commands.enumerated() {
+            liveSteps[idx].status = .running
+            let verdict = CommandSafetyGate.evaluate(
+                command,
+                mode: mode,
+                appName: activeApp,
+                elements: nil
+            )
+
+            switch verdict {
+            case .deny(let reason):
+                liveSteps[idx].status = .failed
+                statusLine = reason
+                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: "denied", detail: reason)
+                return reason
+
+            case .confirm(let reason):
+                let approved = await requestConfirmation(commandSummary: command.displaySummary, reason: reason)
+                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
+                guard approved else {
+                    liveSteps[idx].status = .skipped
+                    statusLine = "Cancelled."
+                    return "Cancelled: \(command.displaySummary)"
+                }
+
+            case .allow:
+                break
+            }
+
+            // In Private mode, never dispatch acting commands if the chosen app isn't running.
+            if privateAppBundleID != nil && targetPID == 0 && command.isActingCommand {
+                liveSteps[idx].status = .failed
+                let msg = "Private mode app is not running — skipped \(command.displaySummary)."
+                statusLine = msg
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "denied", detail: msg)
+                return msg
+            }
+
+            let stepStart = Date()
+            do {
+                setActionMood(for: command)
+                let result = try await executor.execute(
+                    command,
+                    mode: mode,
+                    table: instantTable,
+                    frameSize: displayFrame.size,
+                    displayFrame: displayFrame
+                )
+                let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "ok", durationMs: ms, detail: result)
+                liveSteps[idx].status = .done
+                outcomes.append(result)
+            } catch {
+                let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
+                liveSteps[idx].status = .failed
+                activeActionMood = .alert
+                settleActionMoodAfter(2.0)
+                statusLine = error.localizedDescription
+                return error.localizedDescription
+            }
+        }
+
+        let hasActingCommand = match.commands.contains(where: \.isActingCommand)
+        let finalSummary = (mode == .dryRun && hasActingCommand)
+            ? "[Dry-run] \(match.summary)"
+            : (outcomes.last ?? match.summary)
+        settleActionMoodAfter(2.0)
+        statusLine = finalSummary
+        onSpeak(finalSummary)
+        return finalSummary
+    }
+
+    /// Runs a multi-turn Freefall streaming command task:
+    /// captures frame from `ContinuousScreenStream` (0ms) + `#1..#N` AX table,
+    /// streams commands line-by-line, checks `CommandSafetyGate`, and dispatches
+    /// each line the moment `\n` arrives.
+    func runStreamingTask(
+        goal: String,
+        mode: ExecutionMode,
+        privateAppBundleID: String?,
+        provider: AIProvider,
+        model: String,
+        apiKey: String?,
+        localBaseURL: String,
+        memories: [String],
+        onSpeak: @escaping (String) -> Void,
+        onStatus: @escaping (String) -> Void
+    ) async throws -> String {
+        isRunning = true
+        liveSteps = []
+        statusLine = nil
+        defer {
+            isRunning = false
+            resolveConfirmation(approved: false)
+        }
+
+        var history: [String] = []
+        var spokenLines: [String] = []
+        let maxTurns = 6
+
+        for turn in 1...maxTurns {
+            try Task.checkCancellation()
+
+            onStatus(turn == 1 ? "Looking at your screen…" : "Checking what changed…")
+            let frame = await screenStream.freshFrame(privateAppBundleID: privateAppBundleID)
+            if let privateAppBundleID, frame == nil {
+                let msg = "Your Private-mode app (\(privateAppBundleID)) isn't running or has no visible window, so I didn't capture your screen."
+                statusLine = msg
+                onSpeak(msg)
+                return msg
+            }
+            let displayFrame = frame?.displayFrame ?? NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let frameSize = frame?.pixelSize ?? displayFrame.size
+            let baseTimestamp = frame?.timestamp ?? Date().timeIntervalSinceReferenceDate
+
+            tableGeneration += 1
+            let scan = executor.buildElementTable(
+                generation: tableGeneration,
+                privateAppBundleID: privateAppBundleID
+            )
+
+            let request = StreamingCommandRequest(
+                userGoal: goal,
+                mode: mode,
+                appName: scan.appName,
+                windowTitle: scan.windowTitle,
+                frameJPEG: frame?.jpegData,
+                frameSize: frameSize,
+                elements: scan.table,
+                history: history,
+                memories: memories,
+                provider: provider,
+                model: model,
+                apiKey: apiKey,
+                localBaseURL: localBaseURL
+            )
+
+            var didActThisTurn = false
+            var doneSummary: String?
+            var rejectedThisTurn = false
+
+            for try await event in StreamingCommandClient.stream(request) {
+                try Task.checkCancellation()
+
+                switch event {
+                case .rawText:
+                    break
+
+                case .finished:
+                    break
+
+                case .command(let cmd):
+                    if rejectedThisTurn {
+                        // Freefall post-reject guard: skip all remaining commands in this turn
+                        liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .skipped))
+                        continue
+                    }
+
+                    let stepIndex = liveSteps.count
+                    liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .running))
+                    onStatus(cmd.displaySummary)
+
+                    let verdict = CommandSafetyGate.evaluate(
+                        cmd,
+                        mode: mode,
+                        appName: scan.appName,
+                        elements: scan.table
+                    )
+
+                    switch verdict {
+                    case .deny(let reason):
+                        liveSteps[stepIndex].status = .failed
+                        history.append("Refused \(cmd.displaySummary): \(reason)")
+                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "denied", detail: reason)
+                        rejectedThisTurn = true
+                        statusLine = reason
+                        continue
+
+                    case .confirm(let reason):
+                        let approved = await requestConfirmation(
+                            commandSummary: cmd.displaySummary,
+                            reason: reason
+                        )
+                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
+                        guard approved else {
+                            liveSteps[stepIndex].status = .skipped
+                            history.append("User declined \(cmd.displaySummary)")
+                            rejectedThisTurn = true
+                            statusLine = "Cancelled \(cmd.displaySummary)."
+                            continue
+                        }
+
+                    case .allow:
+                        break
+                    }
+
+                    // Stale pixel check before clicking raw coordinates
+                    if case .click(let x, let y, _, _) = cmd,
+                       screenStream.isPixelStale(point: CGPoint(x: x, y: y), baseTimestamp: baseTimestamp) {
+                        liveSteps[stepIndex].status = .skipped
+                        history.append("Skipped stale click at (\(Int(x)), \(Int(y))) — screen moved")
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "stale_pixel")
+                        rejectedThisTurn = true
+                        continue
+                    }
+
+                    let actionStart = Date()
+                    do {
+                        setActionMood(for: cmd)
+                        let outcome = try await executor.execute(
+                            cmd,
+                            mode: mode,
+                            table: scan.table,
+                            frameSize: frameSize,
+                            displayFrame: displayFrame
+                        )
+                        let ms = Int(Date().timeIntervalSince(actionStart) * 1000)
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "ok", durationMs: ms, detail: outcome)
+                        liveSteps[stepIndex].status = .done
+                        history.append("\(cmd.displaySummary) -> \(outcome)")
+
+                        switch cmd {
+                        case .say(let text):
+                            spokenLines.append(text)
+                            onSpeak(text)
+                        case .done(let summary):
+                            doneSummary = summary.isEmpty ? "Done." : summary
+                            activeActionMood = .success
+                            settleActionMoodAfter(2.6)
+                        default:
+                            if cmd.isActingCommand {
+                                didActThisTurn = true
+                            }
+                        }
+                    } catch {
+                        let ms = Int(Date().timeIntervalSince(actionStart) * 1000)
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
+                        liveSteps[stepIndex].status = .failed
+                        activeActionMood = .alert
+                        settleActionMoodAfter(2.2)
+                        history.append("Failed \(cmd.displaySummary): \(error.localizedDescription)")
+                        rejectedThisTurn = true
+                    }
+                }
+            }
+
+            if let doneSummary {
+                statusLine = doneSummary
+                if spokenLines.isEmpty {
+                    onSpeak(doneSummary)
+                }
+                return spokenLines.isEmpty ? doneSummary : (spokenLines + [doneSummary]).joined(separator: "\n")
+            }
+
+            if !didActThisTurn || mode == .guide || mode == .dryRun {
+                let summary = spokenLines.isEmpty
+                    ? (statusLine ?? "Done.")
+                    : spokenLines.joined(separator: "\n")
+                return summary
+            }
+
+            // Brief settle pause before observing fresh frame for next turn
+            try await Task.sleep(for: .milliseconds(220))
+        }
+
+        let fallback = spokenLines.last ?? "Finished the steps I could see. Let me know if you want me to keep going."
+        statusLine = fallback
+        return fallback
+    }
+
+    // MARK: - Confirmation Countdown (10s, Fail-Safe Cancel)
+
+    private func requestConfirmation(commandSummary: String, reason: String) async -> Bool {
+        resolveConfirmation(approved: false)
+        pendingConfirmation = PendingCommandConfirmation(
+            commandSummary: commandSummary,
+            reason: reason,
+            secondsRemaining: 10
+        )
+
+        return await withCheckedContinuation { continuation in
+            confirmationContinuation = continuation
+            countdownTask?.cancel()
+            countdownTask = Task { @MainActor [weak self] in
+                for remaining in stride(from: 9, through: 0, by: -1) {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self else { return }
+                    if remaining == 0 {
+                        self.resolveConfirmation(approved: false)
+                        return
+                    }
+                    self.pendingConfirmation?.secondsRemaining = remaining
+                }
+            }
+        }
+    }
+
+    private func resolveConfirmation(approved: Bool) {
+        countdownTask?.cancel()
+        countdownTask = nil
+        pendingConfirmation = nil
+        if let continuation = confirmationContinuation {
+            confirmationContinuation = nil
+            continuation.resume(returning: approved)
+        }
+    }
+}

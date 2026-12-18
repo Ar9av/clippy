@@ -1,10 +1,13 @@
 import Foundation
 
-public enum AIProvider: String, CaseIterable, Codable, Identifiable {
+public enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case claudeCLI
     case codexCLI
     case openAI
     case anthropic
+    case gemini
+    case openRouter
+    case deepSeek
     case local
 
     public var id: String { rawValue }
@@ -15,6 +18,9 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable {
         case .codexCLI: "Codex"
         case .openAI: "OpenAI API"
         case .anthropic: "Anthropic API"
+        case .gemini: "Google Gemini"
+        case .openRouter: "OpenRouter"
+        case .deepSeek: "DeepSeek"
         case .local: "Local Model"
         }
     }
@@ -25,6 +31,9 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable {
         case .codexCLI: "Codex"
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
+        case .gemini: "Gemini"
+        case .openRouter: "OpenRouter"
+        case .deepSeek: "DeepSeek"
         case .local: "your local model"
         }
     }
@@ -39,13 +48,42 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable {
             "Calls OpenAI directly with an API key stored in macOS Keychain."
         case .anthropic:
             "Calls Anthropic directly with an API key stored in macOS Keychain."
+        case .gemini:
+            "Calls Google Gemini directly with streaming vision support. Key stored in macOS Keychain."
+        case .openRouter:
+            "Routes to any model on OpenRouter (Claude, Gemini, GPT, Qwen, etc.) with one key in Keychain."
+        case .deepSeek:
+            "Calls DeepSeek directly with streaming chat completions. Key stored in macOS Keychain."
         case .local:
             "Calls an OpenAI-compatible local server — Ollama, LM Studio, or llama.cpp's server — running on your Mac. No API key, no data leaves your machine."
         }
     }
 
     public var needsAPIKey: Bool {
-        self == .openAI || self == .anthropic
+        switch self {
+        case .openAI, .anthropic, .gemini, .openRouter, .deepSeek:
+            true
+        case .claudeCLI, .codexCLI, .local:
+            false
+        }
+    }
+
+    /// Keychain account identifier for providers that store an API key.
+    public var keychainAccount: String {
+        switch self {
+        case .openAI: "openai-api-key"
+        case .anthropic: "anthropic-api-key"
+        case .gemini: "gemini-api-key"
+        case .openRouter: "openrouter-api-key"
+        case .deepSeek: "deepseek-api-key"
+        case .claudeCLI, .codexCLI, .local: "\(rawValue)-api-key"
+        }
+    }
+
+    /// Whether this provider supports direct HTTP SSE line-by-line streaming
+    /// for Freefall-style screen control.
+    public var supportsHTTPStreaming: Bool {
+        !usesCLI
     }
 
     /// `.local` needs configuration too — a server URL and a model name —
@@ -76,6 +114,9 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable {
         // 2.8 s, 4.1-mini 4.4 s and it got the marker format wrong.
         case .openAI: ["gpt-5.6-luna", "gpt-5.4-mini", "gpt-5.6-sol", "gpt-4.1-mini"]
         case .anthropic: ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-5-haiku-20241022"]
+        case .gemini: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+        case .openRouter: ["google/gemini-2.5-flash", "anthropic/claude-sonnet-4", "openai/gpt-4.1-mini"]
+        case .deepSeek: ["deepseek-chat", "deepseek-reasoner"]
         case .local: []
         }
     }
@@ -85,6 +126,9 @@ public enum AIProvider: String, CaseIterable, Codable, Identifiable {
         case .claudeCLI, .codexCLI: ""
         case .openAI: "gpt-5.6-luna"
         case .anthropic: "claude-sonnet-4-20250514"
+        case .gemini: "gemini-2.5-flash"
+        case .openRouter: "google/gemini-2.5-flash"
+        case .deepSeek: "deepseek-chat"
         case .local: ""
         }
     }

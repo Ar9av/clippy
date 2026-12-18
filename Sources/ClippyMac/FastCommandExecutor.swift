@@ -1,0 +1,717 @@
+import AppKit
+import ApplicationServices
+import ClippyCore
+import Foundation
+
+/// High-speed executor for `FreefallCommand` across all 4 `ExecutionMode`s:
+/// Dry-run, Background (AX-first / `CGEventPostToPid`), Drive (tagged HID
+/// `CGEventPost`), and Guide (Win98 overlay annotations only).
+@MainActor
+final class FastCommandExecutor {
+    private let screenAwareness: ScreenAwarenessService
+    private let typingService: ScreenTypingService
+    private let guideOverlay: GuideOverlayController
+    private var liveAXElements: [Int: AXUIElement] = [:]
+
+    init(
+        screenAwareness: ScreenAwarenessService,
+        typingService: ScreenTypingService,
+        guideOverlay: GuideOverlayController
+    ) {
+        self.screenAwareness = screenAwareness
+        self.typingService = typingService
+        self.guideOverlay = guideOverlay
+    }
+
+    /// Captures a fast, prioritized `#1..#N` AX element table for the frontmost
+    /// external app (or `privateAppBundleID` if set) and keeps live `AXUIElement`
+    /// handles so `press #N` / `type #N` execute in Background mode without
+    /// moving the user's pointer.
+    func buildElementTable(
+        generation: Int,
+        privateAppBundleID: String? = nil
+    ) -> (table: IndexedElementTable, appName: String, windowTitle: String, pid: Int32) {
+        liveAXElements.removeAll()
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let targetApp: NSRunningApplication?
+        if let bundleID = privateAppBundleID {
+            targetApp = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundleID }
+        } else if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
+            targetApp = front
+        } else {
+            targetApp = NSWorkspace.shared.runningApplications.first {
+                $0.activationPolicy == .regular && $0.processIdentifier != ownPID && !$0.isHidden
+            }
+        }
+
+        guard let app = targetApp, AXIsProcessTrusted() else {
+            let name = targetApp?.localizedName ?? ""
+            let pid = targetApp?.processIdentifier ?? 0
+            return (
+                IndexedElementTable(generation: generation, appName: name, pid: pid, elements: []),
+                name,
+                "",
+                pid
+            )
+        }
+
+        let appName = app.localizedName ?? ""
+        let pid = app.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
+
+        var windowTitle = ""
+        var focusedWindowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
+           let winRef = focusedWindowRef {
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(winRef as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let t = titleRef as? String {
+                windowTitle = t
+            }
+        }
+
+        // Fast BFS over actionable elements (capped for sub-30ms scans)
+        var collected: [(summary: ScreenElementSummary, ax: AXUIElement, overlay: Bool)] = []
+        var queue: [(el: AXUIElement, overlay: Bool)] = [(appElement, false)]
+        var visited = 0
+        let maxVisited = 1200
+
+        let actionableRoles: Set<String> = [
+            "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+            "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
+            "AXMenuItem", "AXLink", "AXTab", "AXSlider", "AXDisclosureTriangle",
+            "AXCell", "AXRow"
+        ]
+        let overlayRoles: Set<String> = ["AXMenu", "AXPopover", "AXSheet", "AXDialog"]
+
+        while !queue.isEmpty && visited < maxVisited && collected.count < 220 {
+            let current = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(current.el, kAXRoleAttribute as CFString, &roleRef)
+            let rawRole = (roleRef as? String) ?? ""
+            let isOverlay = current.overlay || overlayRoles.contains(rawRole)
+
+            if actionableRoles.contains(rawRole) {
+                if let frame = axFrame(of: current.el), frame.width >= 4, frame.height >= 4 {
+                    let cleanRole = rawRole.replacingOccurrences(of: "AX", with: "")
+                    let label = axLabel(of: current.el) ?? cleanRole
+                    let enabled = axBool(of: current.el, attr: kAXEnabledAttribute as CFString) ?? true
+                    let focused = axBool(of: current.el, attr: kAXFocusedAttribute as CFString) ?? false
+                    let secure = AutomationSafety.isSecureField(role: rawRole, subrole: "")
+                    let value = secure ? nil : axString(of: current.el, attr: kAXValueAttribute as CFString)
+                    let summary = ScreenElementSummary(
+                        id: UUID(),
+                        label: label,
+                        role: cleanRole,
+                        frame: frame,
+                        enabled: enabled,
+                        value: value,
+                        checked: nil,
+                        focused: focused
+                    )
+                    collected.append((summary, current.el, isOverlay))
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(current.el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children.prefix(80) {
+                    queue.append((child, isOverlay))
+                }
+            }
+        }
+
+        // Prioritize overlay controls, then focused/editable/named controls, in reading order
+        let ranked = collected.sorted { a, b in
+            if a.overlay != b.overlay { return a.overlay }
+            let rowA = Int(a.summary.frame.midY / 24)
+            let rowB = Int(b.summary.frame.midY / 24)
+            if rowA != rowB { return rowA < rowB }
+            return a.summary.frame.midX < b.summary.frame.midX
+        }.prefix(150)
+
+        var indexed: [IndexedElement] = []
+        for (offset, item) in ranked.enumerated() {
+            let num = offset + 1
+            liveAXElements[num] = item.ax
+            let secure = AutomationSafety.isSecureField(role: "AX" + item.summary.role, subrole: "")
+            indexed.append(IndexedElement(
+                id: num,
+                label: item.summary.label,
+                role: item.summary.role,
+                frame: item.summary.frame,
+                enabled: item.summary.enabled,
+                value: secure ? nil : item.summary.value,
+                checked: item.summary.checked,
+                focused: item.summary.focused,
+                isSecure: secure,
+                isInOverlayLayer: item.overlay,
+                pid: pid
+            ))
+        }
+
+        let table = IndexedElementTable(
+            generation: generation,
+            appName: appName,
+            pid: pid,
+            elements: indexed
+        )
+        return (table, appName, windowTitle, pid)
+    }
+
+    /// Executes a single validated `FreefallCommand` under `mode`.
+    func execute(
+        _ command: FreefallCommand,
+        mode: ExecutionMode,
+        table: IndexedElementTable?,
+        frameSize: CGSize,
+        displayFrame: CGRect
+    ) async throws -> String {
+        func screenPoint(px x: Double, py y: Double) -> CGPoint {
+            let sx = frameSize.width > 0 ? displayFrame.width / frameSize.width : 1.0
+            let sy = frameSize.height > 0 ? displayFrame.height / frameSize.height : 1.0
+            return CGPoint(
+                x: displayFrame.origin.x + CGFloat(x) * sx,
+                y: displayFrame.origin.y + CGFloat(y) * sy
+            )
+        }
+
+        // Overlay / non-acting commands run identically in every mode
+        switch command {
+        case .say(let text):
+            return text
+        case .done(let summary):
+            return summary.isEmpty ? "Done." : summary
+        case .wait(let ms):
+            try await Task.sleep(for: .milliseconds(ms))
+            return "Waited \(ms)ms."
+        case .clearOverlay:
+            guideOverlay.clear()
+            return "Cleared overlay."
+        case .point(let x, let y, let label):
+            let pt = screenPoint(px: x, py: y)
+            guideOverlay.add(.circle(center: pt, radius: 22))
+            if let label, !label.isEmpty {
+                guideOverlay.add(.label(point: pt, text: label))
+            }
+            return command.displaySummary
+        case .pointElement(let index, let label):
+            if let el = table?.element(index) {
+                guideOverlay.add(.highlight(rect: el.frame))
+                guideOverlay.add(.label(point: el.center, text: label ?? el.label))
+            }
+            return command.displaySummary
+        case .circle(let x, let y, let r):
+            guideOverlay.add(.circle(center: screenPoint(px: x, py: y), radius: CGFloat(r)))
+            return command.displaySummary
+        case .arrow(let x1, let y1, let x2, let y2):
+            guideOverlay.add(.arrow(start: screenPoint(px: x1, py: y1), end: screenPoint(px: x2, py: y2)))
+            return command.displaySummary
+        case .highlight(let x, let y, let w, let h):
+            let p1 = screenPoint(px: x, py: y)
+            let p2 = screenPoint(px: x + w, py: y + h)
+            guideOverlay.add(.highlight(rect: CGRect(x: p1.x, y: p1.y, width: max(8, p2.x - p1.x), height: max(8, p2.y - p1.y))))
+            return command.displaySummary
+        default:
+            break
+        }
+
+        // Guide mode refuses all acting commands
+        guard mode.allowsActing else {
+            throw ScreenAwarenessError.unsafeAction("Guide mode does not perform acting commands")
+        }
+
+        // Dry-run previews where Clippy would act on the overlay and posts nothing
+        if mode == .dryRun {
+            switch command {
+            case .click(let x, let y, _, _), .doubleClick(let x, let y), .move(let x, let y):
+                let pt = screenPoint(px: x, py: y)
+                guideOverlay.add(.circle(center: pt, radius: 18), autoClearAfter: 5)
+                guideOverlay.add(.label(point: pt, text: "Dry-run: \(command.displaySummary)"), autoClearAfter: 5)
+            case .pressElement(let idx), .focusElement(let idx), .typeElement(let idx, _):
+                if let el = table?.element(idx) {
+                    guideOverlay.add(.highlight(rect: el.frame), autoClearAfter: 5)
+                    guideOverlay.add(.label(point: el.center, text: "Dry-run: \(command.displaySummary)"), autoClearAfter: 5)
+                }
+            default:
+                break
+            }
+            return "[Dry-run] \(command.displaySummary)"
+        }
+
+        // Acting modes: .background and .drive
+        switch command {
+        case .open(let target):
+            return try openTarget(target, bringForward: mode == .drive)
+
+        case .pressElement(let index):
+            guard let el = table?.element(index) else {
+                throw ScreenAwarenessError.targetNotFound("#\(index)")
+            }
+            if let ax = liveAXElements[index] {
+                // Re-verify element didn't shift before pressing
+                if IndexedElementTable.hasElementChanged(
+                    expected: el,
+                    liveRole: axString(of: ax, attr: kAXRoleAttribute as CFString),
+                    liveLabel: axLabel(of: ax),
+                    liveFrame: axFrame(of: ax),
+                    livePID: el.pid
+                ) {
+                    throw ScreenAwarenessError.targetUnavailable
+                }
+                if AXUIElementPerformAction(ax, kAXPressAction as CFString) == .success {
+                    return "Pressed “\(el.label)”."
+                }
+            }
+            if mode == .drive {
+                postTaggedClick(at: el.center, button: .left, count: 1)
+                return "Clicked “\(el.label)”."
+            }
+            // Background fallback: post click directly to PID without moving cursor
+            postClickToPID(el.pid, at: el.center)
+            return "Pressed “\(el.label)” in background."
+
+        case .focusElement(let index):
+            guard let el = table?.element(index), let ax = liveAXElements[index] else {
+                throw ScreenAwarenessError.targetNotFound("#\(index)")
+            }
+            AXUIElementSetAttributeValue(ax, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            return "Focused “\(el.label)”."
+
+        case .typeElement(let index, let text):
+            guard let el = table?.element(index) else {
+                throw ScreenAwarenessError.targetNotFound("#\(index)")
+            }
+            if let ax = liveAXElements[index] {
+                AXUIElementSetAttributeValue(ax, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                    return "Typed into “\(el.label)”."
+                }
+                if AXUIElementSetAttributeValue(ax, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                    return "Typed into “\(el.label)”."
+                }
+            }
+            if mode == .drive {
+                postTaggedClick(at: el.center, button: .left, count: 1)
+                try await Task.sleep(for: .milliseconds(80))
+                try await typingService.insert(text)
+                return "Typed into “\(el.label)”."
+            }
+            throw ScreenAwarenessError.textNotAccepted(el.label)
+
+        case .type(let text):
+            if mode == .background {
+                guard let pid = table?.pid, pid > 0 else {
+                    throw ScreenAwarenessError.noExternalApp
+                }
+                guard typeInBackground(text, targetPID: pid) else {
+                    throw ScreenAwarenessError.textNotAccepted(table?.appName ?? "target app")
+                }
+                return "Typed “\(text)” in \(table?.appName ?? "target app")."
+            }
+            try await typingService.insert(text)
+            return "Typed “\(text)”."
+
+        case .press(let chord):
+            if mode == .background {
+                guard let pid = table?.pid, pid > 0 else {
+                    throw ScreenAwarenessError.noExternalApp
+                }
+                if triggerMenuShortcutInBackground(chord: chord, targetPID: pid) {
+                    return "Pressed \(chord) in \(table?.appName ?? "target app")."
+                }
+                postKeyChord(chord, targetPID: pid)
+                return "Pressed \(chord) in \(table?.appName ?? "target app")."
+            }
+            postKeyChord(chord, targetPID: nil)
+            return "Pressed \(chord)."
+
+        case .move(let x, let y):
+            guard mode == .drive else { return "Skipped pointer move in Background mode." }
+            let pt = screenPoint(px: x, py: y)
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+                ev.post(tap: .cghidEventTap)
+            }
+            return "Moved pointer."
+
+        case .click(let x, let y, let button, let count):
+            let pt = screenPoint(px: x, py: y)
+            if mode == .background, let pid = table?.pid, pid > 0 {
+                postClickToPID(pid, at: pt)
+                return "Clicked in background."
+            }
+            postTaggedClick(at: pt, button: button, count: count)
+            return command.displaySummary
+
+        case .doubleClick(let x, let y):
+            let pt = screenPoint(px: x, py: y)
+            postTaggedClick(at: pt, button: .left, count: 2)
+            return command.displaySummary
+
+        case .drag(let x1, let y1, let x2, let y2):
+            let p1 = screenPoint(px: x1, py: y1)
+            let p2 = screenPoint(px: x2, py: y2)
+            postTaggedDrag(from: p1, to: p2)
+            return command.displaySummary
+
+        case .scroll(let x, let y, let dx, let dy):
+            let pt = screenPoint(px: x, py: y)
+            postTaggedScroll(at: pt, dx: dx, dy: dy)
+            return command.displaySummary
+
+        default:
+            return command.displaySummary
+        }
+    }
+
+    // MARK: - Open App / Folder / URL
+
+    private func openTarget(_ target: String, bringForward: Bool) throws -> String {
+        let lower = target.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:"),
+           let url = URL(string: target) {
+            NSWorkspace.shared.open(url)
+            return "Opened \(target)."
+        }
+
+        // Common folders (Downloads, Desktop, Documents, Applications)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let folderMap: [String: URL] = [
+            "downloads": home.appendingPathComponent("Downloads"),
+            "desktop": home.appendingPathComponent("Desktop"),
+            "documents": home.appendingPathComponent("Documents"),
+            "home": home
+        ]
+        if let folderURL = folderMap[lower] {
+            NSWorkspace.shared.open(folderURL)
+            return "Opened \(target) folder."
+        }
+
+        // Already running app match
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.localizedName ?? "").caseInsensitiveCompare(target) == .orderedSame
+        }) {
+            let name = running.localizedName ?? target
+            if bringForward {
+                running.activate(options: [.activateAllWindows])
+                return "Switched to \(name)."
+            } else {
+                if running.isHidden {
+                    running.unhide()
+                }
+                return "\(name) is already running (Background mode kept your focus)."
+            }
+        }
+
+        // Launch installed application by name
+        let searchDirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", home.appendingPathComponent("Applications").path]
+        for dir in searchDirs {
+            let candidate = URL(fileURLWithPath: dir).appendingPathComponent("\(target).app")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = bringForward
+                NSWorkspace.shared.openApplication(at: candidate, configuration: config)
+                return "Opened \(target)."
+            }
+        }
+
+        throw ScreenAwarenessError.appNotFound(target)
+    }
+
+    // MARK: - Tagged HID & PID Input Posting
+
+    private func postTaggedClick(at point: CGPoint, button: FreefallCommand.MouseButton, count: Int) {
+        let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) = switch button {
+        case .left: (.leftMouseDown, .leftMouseUp, .left)
+        case .right: (.rightMouseDown, .rightMouseUp, .right)
+        case .middle: (.otherMouseDown, .otherMouseUp, .center)
+        }
+        for clickIndex in 1...max(1, count) {
+            if let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: cgButton) {
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+                down.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+                down.post(tap: .cghidEventTap)
+            }
+            if let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: cgButton) {
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+                up.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func postClickToPID(_ pid: Int32, at point: CGPoint) {
+        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+            down.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            up.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            down.postToPid(pid)
+            up.postToPid(pid)
+        }
+    }
+
+    private func postTaggedDrag(from p1: CGPoint, to p2: CGPoint) {
+        let steps = 8
+        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) {
+            down.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            down.post(tap: .cghidEventTap)
+        }
+        for i in 1...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
+            if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                drag.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+                drag.post(tap: .cghidEventTap)
+            }
+        }
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postTaggedScroll(at point: CGPoint, dx: Double, dy: Double) {
+        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            move.post(tap: .cghidEventTap)
+        }
+        // Convert pixel delta to wheel ticks (roughly 120px = 3 lines)
+        let wheelY = Int32((dy / 40.0).rounded())
+        let wheelX = Int32((dx / 40.0).rounded())
+        if let scroll = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .line,
+            wheelCount: 2,
+            wheel1: wheelY,
+            wheel2: wheelX,
+            wheel3: 0
+        ) {
+            scroll.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            scroll.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postKeyChord(_ chord: String, targetPID: Int32?) {
+        let parts = chord.lowercased().split(separator: "+").map(String.init)
+        guard let keyPart = parts.last, let keyCode = virtualKeyCode(for: keyPart) else { return }
+
+        var flags: CGEventFlags = []
+        for mod in parts.dropLast() {
+            switch mod {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "option", "alt": flags.insert(.maskAlternate)
+            case "control", "ctrl": flags.insert(.maskControl)
+            default: break
+            }
+        }
+
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            down.flags = flags
+            up.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            up.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
+            if let pid = targetPID, pid > 0 {
+                down.postToPid(pid)
+                up.postToPid(pid)
+            } else {
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func virtualKeyCode(for key: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+            "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+            "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
+            "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43,
+            "/": 44, "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50,
+            "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+            "left": 123, "right": 124, "down": 125, "up": 126,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+            "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
+        ]
+        return map[key]
+    }
+
+    // MARK: - Background AX Typing & Menu Shortcuts
+
+    /// Types into `targetPID` purely via Accessibility without activating or
+    /// touching any other app (never falls back to the frontmost app).
+    private func typeInBackground(_ text: String, targetPID: Int32) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let appEl = AXUIElementCreateApplication(targetPID)
+        AXUIElementSetMessagingTimeout(appEl, 0.35)
+
+        // 1. Try the app's own focused UI element first
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef {
+            let el = focused as! AXUIElement
+            if writeTextViaAX(text, into: el) {
+                return true
+            }
+        }
+
+        // 2. Otherwise find the first editable text area/field in the app's front/focused window
+        var windowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &windowRef) != .success {
+            var windowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let windows = windowsRef as? [AXUIElement] {
+                windowRef = windows.first
+            }
+        }
+        guard let rootWin = windowRef else { return false }
+        if let editable = findFirstEditableElement(in: rootWin as! AXUIElement) {
+            return writeTextViaAX(text, into: editable)
+        }
+        return false
+    }
+
+    private func writeTextViaAX(_ text: String, into element: AXUIElement) -> Bool {
+        let role = axString(of: element, attr: kAXRoleAttribute as CFString) ?? ""
+        let subrole = axString(of: element, attr: kAXSubroleAttribute as CFString) ?? ""
+        guard !AutomationSafety.isSecureField(role: role, subrole: subrole) else { return false }
+
+        let editableRoles: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"]
+        guard editableRoles.contains(role) else { return false }
+
+        if AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+            return true
+        }
+        let existing = axString(of: element, attr: kAXValueAttribute as CFString) ?? ""
+        let updated = existing + text
+        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, updated as CFTypeRef) == .success
+    }
+
+    private func findFirstEditableElement(in root: AXUIElement) -> AXUIElement? {
+        let editableRoles: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"]
+        var queue: [AXUIElement] = [root]
+        var visited = 0
+        while !queue.isEmpty && visited < 400 {
+            let current = queue.removeFirst()
+            visited += 1
+            let role = axString(of: current, attr: kAXRoleAttribute as CFString) ?? ""
+            if editableRoles.contains(role) {
+                let subrole = axString(of: current, attr: kAXSubroleAttribute as CFString) ?? ""
+                if !AutomationSafety.isSecureField(role: role, subrole: subrole) {
+                    return current
+                }
+            }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(60))
+            }
+        }
+        return nil
+    }
+
+    /// Triggers standard menu shortcuts (cmd+a, cmd+z, cmd+c, cmd+w, cmd+f, etc.)
+    /// directly via `targetPID`'s AX MenuBar so they reliably execute in
+    /// Background mode without stealing focus.
+    private func triggerMenuShortcutInBackground(chord: String, targetPID: Int32) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let normalized = chord.lowercased()
+        let parts = normalized.split(separator: "+").map(String.init)
+        guard parts.count >= 2, let key = parts.last, key.count == 1 else { return false }
+        let mods = Set(parts.dropLast())
+        guard mods.contains("cmd") || mods.contains("command") else { return false }
+
+        let expectedKey = key.uppercased()
+        // AXMenuItemCmdModifiers bitmask: 0 = Cmd only, 1 = Shift+Cmd, 2 = Option+Cmd, 4 = Control+Cmd
+        var expectedModMask = 0
+        if mods.contains("shift") { expectedModMask |= 1 }
+        if mods.contains("option") || mods.contains("alt") { expectedModMask |= 2 }
+        if mods.contains("control") || mods.contains("ctrl") { expectedModMask |= 4 }
+
+        let appEl = AXUIElementCreateApplication(targetPID)
+        AXUIElementSetMessagingTimeout(appEl, 0.35)
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBar = menuBarRef else { return false }
+
+        var queue: [AXUIElement] = [menuBar as! AXUIElement]
+        var visited = 0
+        while !queue.isEmpty && visited < 600 {
+            let current = queue.removeFirst()
+            visited += 1
+            let role = axString(of: current, attr: kAXRoleAttribute as CFString) ?? ""
+            if role == "AXMenuItem" {
+                var cmdCharRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current, "AXMenuItemCmdChar" as CFString, &cmdCharRef) == .success,
+                   let cmdChar = cmdCharRef as? String,
+                   cmdChar.uppercased() == expectedKey {
+                    var modRef: CFTypeRef?
+                    let modVal: Int
+                    if AXUIElementCopyAttributeValue(current, "AXMenuItemCmdModifiers" as CFString, &modRef) == .success,
+                       let num = modRef as? Int {
+                        modVal = num
+                    } else {
+                        modVal = 0
+                    }
+                    if modVal == expectedModMask {
+                        let enabled = axBool(of: current, attr: kAXEnabledAttribute as CFString) ?? true
+                        if enabled && AXUIElementPerformAction(current, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+            }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                queue.append(contentsOf: children)
+            }
+        }
+        return false
+    }
+
+    // MARK: - AX Attribute Helpers
+
+    private func axString(of element: AXUIElement, attr: CFString) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private func axBool(of element: AXUIElement, attr: CFString) -> Bool? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
+        return ref as? Bool
+    }
+
+    private func axLabel(of element: AXUIElement) -> String? {
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute] {
+            if let s = axString(of: element, attr: attr as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty {
+                return s
+            }
+        }
+        return nil
+    }
+
+    private func axFrame(of element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef else { return nil }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
+        AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        return CGRect(origin: pos, size: size)
+    }
+}

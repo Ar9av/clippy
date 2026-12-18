@@ -44,10 +44,21 @@ enum ClippyMood: Equatable {
     case alert
     /// Gesturing toward something on screen, in the viewer's direction.
     case pointing(PointDirection)
+    /// Action-driven animation governed by what Clippy is currently doing.
+    /// Falls back to the character's default idle/explain animation if a
+    /// particular character sheet doesn't have the specific clip.
+    case action(ActionVisual)
     /// A one-shot reaction the model picked for its own reply.
     case feeling(ClippyFeeling)
 
     enum PointDirection: Equatable { case left, right, up, down }
+
+    enum ActionVisual: Equatable {
+        case writing
+        case searching
+        case clicking
+        case opening
+    }
 
     /// Reactions play once and settle back to idle rather than looping for
     /// as long as the mood is held.
@@ -59,6 +70,10 @@ enum ClippyMood: Equatable {
     var animationNames: [String] {
         switch self {
         case .feeling(let feeling): Self.reactions(for: feeling)
+        case .action(.writing): ["Writing", "GetTechy", "Processing", "Explain"]
+        case .action(.searching): ["Searching", "CheckingSomething", "LookLeft", "Thinking"]
+        case .action(.clicking): ["GestureRight", "GetAttention", "Point", "Explain"]
+        case .action(.opening): ["GetWizardy", "Show", "Wave", "GetAttention"]
         case .pointing(.left): ["GestureLeft", "LookLeft"]
         case .pointing(.right): ["GestureRight", "LookRight"]
         case .pointing(.up): ["GestureUp", "LookUp"]

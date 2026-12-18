@@ -125,7 +125,70 @@ final class ChatViewModel: ObservableObject {
     @Published var alwaysAutoRunScreenPlans: Bool {
         didSet { UserDefaults.standard.set(alwaysAutoRunScreenPlans, forKey: "alwaysAutoRunScreenPlans") }
     }
+    /// Freefall-style execution mode: Dry-run, Background (default), Drive, or Guide.
+    @Published var executionMode: ExecutionMode {
+        didSet {
+            UserDefaults.standard.set(executionMode.rawValue, forKey: "executionMode")
+            freefall.safetyMonitor.currentMode = { [weak self] in self?.executionMode ?? .background }
+        }
+    }
+    /// Drive mode uses real mouse/keyboard HID events and requires explicit opt-in in Settings.
+    @Published var allowDriveMode: Bool {
+        didSet {
+            UserDefaults.standard.set(allowDriveMode, forKey: "allowDriveMode")
+            if !allowDriveMode && executionMode == .drive {
+                executionMode = .background
+            }
+        }
+    }
+    /// Sensitivity for detecting user mouse takeover in Drive / Dry-run modes.
+    @Published var pointerTolerance: PointerTolerance {
+        didSet {
+            UserDefaults.standard.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
+            freefall.safetyMonitor.tolerance = pointerTolerance
+        }
+    }
+    /// Enables Freefall's fast continuous-stream + line-by-line streaming command engine.
+    @Published var useFastStreamingEngine: Bool {
+        didSet {
+            UserDefaults.standard.set(useFastStreamingEngine, forKey: "useFastStreamingEngine")
+            if useFastStreamingEngine {
+                freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
+            } else {
+                freefall.stopScreenStream()
+            }
+        }
+    }
+    /// Optional Private Mode: when set to a bundle ID, only that app's windows are captured.
+    @Published var privateAppBundleID: String? {
+        didSet {
+            UserDefaults.standard.set(privateAppBundleID, forKey: "privateAppBundleID")
+            if useFastStreamingEngine {
+                freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
+            }
+        }
+    }
+    /// Always-on hands-free continuous microphone listening (Freefall-style VAD).
+    @Published var continuousListeningEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(continuousListeningEnabled, forKey: "continuousListeningEnabled")
+            if continuousListeningEnabled {
+                Task { await voiceListener.start() }
+            } else {
+                voiceListener.stop()
+            }
+        }
+    }
+    /// When enabled, continuous listening only fires on utterances starting with
+    /// "Hey Clippy" / "Hey <character>". Off by default so you can just talk.
+    @Published var requireWakeWord: Bool {
+        didSet {
+            UserDefaults.standard.set(requireWakeWord, forKey: "requireWakeWord")
+        }
+    }
 
+    let freefall = FreefallEngine()
+    let voiceListener = ContinuousVoiceListener()
     let speech = SpeechService()
     let permissions = PermissionsModel()
     private var currentRequestTask: Task<Void, Never>?
@@ -150,9 +213,18 @@ final class ChatViewModel: ObservableObject {
         speakReplies = UserDefaults.standard.object(forKey: "speakReplies") as? Bool ?? true
         alwaysOnTop = UserDefaults.standard.object(forKey: "alwaysOnTop") as? Bool ?? false
         // The sprite sheet is charming, but a resting paperclip is smoother by default.
-        animateClippy = UserDefaults.standard.object(forKey: "animateClippy") as? Bool ?? false
+        animateClippy = UserDefaults.standard.object(forKey: "animateClippy") as? Bool ?? true
         character = ClippyCharacter.persisted
-        alwaysAutoRunScreenPlans = UserDefaults.standard.object(forKey: "alwaysAutoRunScreenPlans") as? Bool ?? false
+        alwaysAutoRunScreenPlans = UserDefaults.standard.object(forKey: "alwaysAutoRunScreenPlans") as? Bool ?? true
+        let rawAllowDrive = UserDefaults.standard.object(forKey: "allowDriveMode") as? Bool ?? true
+        allowDriveMode = rawAllowDrive
+        let savedMode = ExecutionMode(rawValue: UserDefaults.standard.string(forKey: "executionMode") ?? "") ?? .drive
+        executionMode = (savedMode == .drive && !rawAllowDrive) ? .background : savedMode
+        pointerTolerance = PointerTolerance(rawValue: UserDefaults.standard.string(forKey: "pointerTolerance") ?? "") ?? .standard
+        useFastStreamingEngine = UserDefaults.standard.object(forKey: "useFastStreamingEngine") as? Bool ?? true
+        privateAppBundleID = UserDefaults.standard.string(forKey: "privateAppBundleID")
+        continuousListeningEnabled = UserDefaults.standard.object(forKey: "continuousListeningEnabled") as? Bool ?? false
+        requireWakeWord = UserDefaults.standard.object(forKey: "requireWakeWord") as? Bool ?? false
         showOnboarding = !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
         let storedCustomPrompts: [CustomPrompt]
         if let data = UserDefaults.standard.data(forKey: "customPrompts"),
@@ -176,6 +248,38 @@ final class ChatViewModel: ObservableObject {
         }
         ScreenTypingService.shared.startTracking()
         ScreenAwarenessService.shared.startTracking()
+        freefall.safetyMonitor.tolerance = pointerTolerance
+        freefall.safetyMonitor.currentMode = { [weak self] in self?.executionMode ?? .background }
+        freefall.onStopRequested = { [weak self] decision in
+            guard let self else { return }
+            self.speech.stopSpeaking()
+            if decision == .killAll {
+                self.continuousListeningEnabled = false
+                self.voiceListener.stop()
+            }
+            if decision == .killAll || decision == .userTakeover || self.isLoading || self.isRunningScreenPlan {
+                self.cancelRequest()
+            }
+        }
+        freefall.safetyMonitor.onToggleContinuousListening = { [weak self] in
+            self?.continuousListeningEnabled.toggle()
+        }
+        voiceListener.attach(speech: speech)
+        voiceListener.shouldIgnoreAudio = { [weak self] in
+            guard let self else { return true }
+            return self.speech.isSpeaking || self.speech.isListening || self.isLoading || self.isRunningScreenPlan
+        }
+        voiceListener.characterName = { [weak self] in self?.character.title ?? "Clippy" }
+        voiceListener.requireWakeWord = { [weak self] in self?.requireWakeWord ?? false }
+        voiceListener.onUtterance = { [weak self] utterance in
+            self?.send(utterance)
+        }
+        if continuousListeningEnabled {
+            Task { [weak self] in await self?.voiceListener.start() }
+        }
+        if useFastStreamingEngine {
+            freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
+        }
         refreshSessions()
         Task.detached(priority: .background) { CacheJanitor.clean() }
         loadMessages()
@@ -333,7 +437,96 @@ final class ChatViewModel: ObservableObject {
         speech.stopSpeaking()
         let attachments = pendingAttachments
         pendingAttachments = []
+
+        // 1. Freefall zero-LLM instant command fast path (~1–20ms, works with no API key!)
+        if attachments.isEmpty, useFastStreamingEngine {
+            let capturedText = text
+            let mode = executionMode
+            let privateID = privateAppBundleID
+            currentRequestTask = Task {
+                if let instantResult = await freefall.tryInstantCommand(
+                    capturedText,
+                    mode: mode,
+                    privateAppBundleID: privateID,
+                    onSpeak: { [weak self] line in
+                        guard let self, self.speakReplies else { return }
+                        self.speech.speak(line)
+                    }
+                ) {
+                    messages.append(ChatMessage(role: .user, content: capturedText))
+                    messages.append(ChatMessage(role: .assistant, content: instantResult))
+                    persistMessages()
+                    currentRequestTask = nil
+                    return
+                }
+                // Not an instant command — proceed to streaming screen engine or normal chat
+                if (requestsScreenPlan || mode == .guide), providerReady {
+                    runFreefallStreamingRequest(text: capturedText)
+                } else {
+                    submitUserMessage(text: capturedText, attachments: [], requestsScreenPlan: requestsScreenPlan)
+                }
+            }
+            return
+        }
+
         submitUserMessage(text: text, attachments: attachments, requestsScreenPlan: requestsScreenPlan)
+    }
+
+    /// Executes a screen task or Guide request using Freefall's continuous
+    /// screen stream + line-by-line SSE command dispatch.
+    private func runFreefallStreamingRequest(text: String) {
+        messages.append(ChatMessage(role: .user, content: text))
+        persistMessages()
+        lastRequestAttachments = []
+        lastRequestUsesScreenPlan = true
+        lastUserRequestText = text
+        isLoading = true
+        isRunningScreenPlan = true
+        activityMessage = "Looking at your screen…"
+        errorMessage = nil
+
+        let chosenProvider = provider
+        let chosenModel = model.isEmpty ? provider.defaultModel : model
+        let apiKey = chosenProvider.needsAPIKey ? KeychainStore.read(account: chosenProvider.rawValue) : nil
+        let baseURL = localBaseURL
+        let mode = executionMode
+        let privateID = privateAppBundleID
+        let memoryFacts = memories.map(\.text)
+
+        currentRequestTask = Task {
+            defer {
+                isLoading = false
+                isRunningScreenPlan = false
+                currentRequestTask = nil
+            }
+            do {
+                let summary = try await freefall.runStreamingTask(
+                    goal: text,
+                    mode: mode,
+                    privateAppBundleID: privateID,
+                    provider: chosenProvider,
+                    model: chosenModel,
+                    apiKey: apiKey,
+                    localBaseURL: baseURL,
+                    memories: memoryFacts,
+                    onSpeak: { [weak self] line in
+                        guard let self, self.speakReplies else { return }
+                        self.speech.speak(line)
+                    },
+                    onStatus: { [weak self] status in
+                        self?.activityMessage = status
+                    }
+                )
+                messages.append(ChatMessage(role: .assistant, content: summary))
+                persistMessages()
+                activityMessage = ""
+            } catch is CancellationError {
+                activityMessage = "Stopped."
+            } catch {
+                errorMessage = error.localizedDescription
+                activityMessage = ""
+            }
+        }
     }
 
     /// Appends the user's message to the transcript and starts the request —
@@ -377,6 +570,8 @@ final class ChatViewModel: ObservableObject {
     /// this a silent no-op for the entire duration of any plan.
     func cancelRequest() {
         PointingChoreographer.shared.cancel()
+        freefall.stopAll()
+        speech.stopSpeaking()
         guard isLoading || isRunningScreenPlan else { return }
         if isRunningScreenPlan {
             cancelPendingScreenPlan()
@@ -1141,7 +1336,9 @@ final class ChatViewModel: ObservableObject {
         if Self.asksToBeShown(normalized) { return false }
         let navigation = [
             "navigate", "go to", "open the", "find the", "find and",
-            "click through", "take me to"
+            "click through", "take me to",
+            "close ", "quit ", "minimize", "maximize", "mute ", "unmute",
+            "pause ", "play "
         ].contains { normalized.contains($0) }
         let placement = [
             " put ", "put ", " type ", "type ", " fill ", "fill ",
@@ -1338,7 +1535,10 @@ final class ChatViewModel: ObservableObject {
     /// "will show the complete plan and require confirmation before running
     /// it," but until this every plan auto-ran regardless of size or risk.
     private func presentOrAutoRun(_ plan: PendingScreenPlan) async {
-        if alwaysAutoRunScreenPlans || Self.qualifiesForAutoRun(plan) {
+        // In Freefall fast mode (or when auto-run is enabled), never interrupt
+        // the user with a "Run plan" approval prompt — safety is enforced
+        // per-step before Send, Submit, Pay, Delete, or Password controls.
+        if useFastStreamingEngine || alwaysAutoRunScreenPlans || Self.qualifiesForAutoRun(plan) {
             await autoRunScreenPlan(plan)
             return
         }

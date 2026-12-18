@@ -2,40 +2,28 @@ import AppKit
 import Speech
 import SwiftUI
 
-/// First-run permission priming. Shown once (tracked by a UserDefaults
-/// flag) instead of leaving permissions to be discovered lazily the first
-/// time a feature silently fails — the app previously had no first-run flow
-/// at all.
+/// First-run permission priming in authentic Windows 98 dialog style.
 struct OnboardingView: View {
     @ObservedObject var permissions: PermissionsModel
-    // `SpeechService` is a nested ObservableObject on ChatViewModel, not a
-    // `@Published` property of it — reading it through
-    // `@EnvironmentObject var viewModel: ChatViewModel` alone would not
-    // subscribe this view to its changes, so it's passed in and observed
-    // directly instead (same reason `permissions` above is its own
-    // `@ObservedObject` rather than read off `viewModel`).
     @ObservedObject var speech: SpeechService
     let onFinish: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Welcome to Clippy")
-                    .font(.title2.bold())
-                Text("A desktop assistant that can chat, see your screen, and carefully guide or click through tasks with your confirmation. A couple of permissions make that possible — you can grant them now or later in Settings.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(RetroPalette.font(14, bold: true))
+                    .foregroundStyle(RetroPalette.text)
+                Text("Fast voice & screen assistant with instant commands, streaming actions, and 4 modes (Dry-run, Background, Drive, Guide). Press Esc twice anytime to stop everything.")
+                    .font(RetroPalette.font(11))
+                    .foregroundStyle(RetroPalette.text)
             }
 
-            // Scrollable: the permission + feature rows can grow past a
-            // fixed height (as the Whisper row did the moment it was
-            // added), and a plain VStack silently clips overflow instead
-            // of resizing the sheet.
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     permissionRow(
                         title: "Accessibility",
-                        why: "Lets Clippy type finished text into a field you've focused, when you ask it to.",
+                        why: "Lets Clippy press buttons, type into fields in Background mode, and detect Esc×2 / mouse takeover.",
                         granted: permissions.accessibilityGranted,
                         enable: { ScreenTypingService.shared.requestAccessibilityPermission() },
                         openSettings: { ScreenTypingService.shared.openAccessibilitySettings() }
@@ -43,7 +31,7 @@ struct OnboardingView: View {
 
                     permissionRow(
                         title: "Screen Recording",
-                        why: "Lets Clippy look at the current app to answer questions about what's on screen, or find a control to click.",
+                        why: "Streams change-gated screen frames to Clippy so it can see what you're working on with ~0ms capture wait.",
                         granted: permissions.screenRecordingGranted,
                         enable: { ScreenAwarenessService.shared.requestPermissions() },
                         openSettings: { ScreenAwarenessService.shared.openScreenRecordingSettings() }
@@ -51,7 +39,7 @@ struct OnboardingView: View {
 
                     permissionRow(
                         title: "Speech Recognition",
-                        why: "Optional — only used if you tap the dictation button to speak a message instead of typing.",
+                        why: "Optional — lets you hold the push-to-talk shortcut or click Dictate to speak commands.",
                         granted: permissions.speechRecognitionStatus == .authorized,
                         enable: { SFSpeechRecognizer.requestAuthorization { _ in } },
                         openSettings: {
@@ -61,12 +49,15 @@ struct OnboardingView: View {
                         }
                     )
 
-                    whisperDictationRow
+                    dictationEngineGroup
                 }
                 .padding(.vertical, 2)
             }
 
             HStack {
+                Text("You can change permissions, providers, and modes anytime in Settings.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
                 Spacer()
                 Button("Get Started") {
                     onFinish()
@@ -74,57 +65,45 @@ struct OnboardingView: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
-        .frame(width: 480, height: 560)
+        .padding(14)
+        .frame(width: 500, height: 580)
+        .retroWindow(title: "Clippy Setup Wizard", onClose: onFinish)
+        .retroDialog()
         .onAppear { permissions.refresh() }
     }
 
-    /// Optional: which recogniser dictation runs through. Distinct from
-    /// `permissionRow` above since there's no system permission to grant —
-    /// just a one-time model download the user opts into. Apple's engine is
-    /// the default and needs nothing.
-    private var whisperDictationRow: some View {
-        GroupBox {
+    private var dictationEngineGroup: some View {
+        GroupBox("Voice & Dictation Engine (Optional)") {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label(
-                        "Dictation Engine",
-                        systemImage: speech.engine.needsModelDownload ? "checkmark.circle.fill" : "circle"
-                    )
-                    .foregroundStyle(speech.engine.needsModelDownload ? Color.green : Color.primary)
-                    Spacer()
-                    Text("Optional").font(.caption).foregroundStyle(.secondary)
-                }
-                Text("The local engines transcribe entirely on this Mac — your voice never leaves it — and each downloads its model once. Apple's needs no download but may send audio off the machine.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Local engines (Parakeet v3 / Whisper) keep your voice 100% on this Mac after a one-time download.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
 
                 if speech.isPreparingModel {
-                    ProgressView(value: speech.modelDownloadProgress)
-                    Text("Downloading model…")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    RetroProgressBar(value: speech.modelDownloadProgress)
+                    Text("Downloading speech model… \(Int(speech.modelDownloadProgress * 100))%")
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(RetroPalette.text)
                 } else {
-                    Picker("", selection: Binding(
-                        get: { speech.engine },
-                        set: { newValue in
-                            speech.engine = newValue
-                            Task { await speech.prepareModel() }
-                        }
-                    )) {
-                        ForEach(DictationEngine.allCases) { engine in
-                            Text(engine.displayName).tag(engine)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.radioGroup)
+                    RetroRadioGroup(
+                        options: DictationEngine.allCases.map { ($0, $0.displayName) },
+                        selection: Binding(
+                            get: { speech.engine },
+                            set: { newValue in
+                                speech.engine = newValue
+                                Task { await speech.prepareModel() }
+                            }
+                        )
+                    )
                     Text(speech.engine.detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(RetroPalette.disabledText)
                 }
 
                 if speech.engine.needsModelDownload, let error = speech.authorizationError {
-                    Text(error).font(.caption).foregroundStyle(.red)
+                    Text(error)
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(RetroPalette.errorText)
                 }
             }
             .padding(6)
@@ -138,15 +117,14 @@ struct OnboardingView: View {
         enable: @escaping () -> Void,
         openSettings: @escaping () -> Void
     ) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
+        GroupBox(title) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label(title, systemImage: granted ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(granted ? Color.green : Color.primary)
+                    Text(granted ? "✓ Granted" : "• Not granted yet")
+                        .font(RetroPalette.font(11, bold: true))
+                        .foregroundStyle(granted ? Color(red: 0.0, green: 0.45, blue: 0.0) : RetroPalette.text)
                     Spacer()
-                    if granted {
-                        Text("Granted").font(.caption).foregroundStyle(.secondary)
-                    } else {
+                    if !granted {
                         Button("Enable…") {
                             enable()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -157,8 +135,8 @@ struct OnboardingView: View {
                     }
                 }
                 Text(why)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.text)
             }
             .padding(6)
         }

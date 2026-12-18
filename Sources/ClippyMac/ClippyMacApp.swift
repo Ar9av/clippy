@@ -138,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // hidden-titlebar-buttons, forced-floating-level, forced-resize
             // treatment as the main balloon/chat window, which is why the
             // Settings sheet used to render with broken chrome.
-            guard !window.isSheet else { continue }
+            guard !window.isSheet, window.identifier != clippyOverlayWindowIdentifier else { continue }
             window.backgroundColor = .clear
             window.isOpaque = false
             window.hasShadow = false

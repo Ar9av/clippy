@@ -49,7 +49,8 @@ struct ContentView: View {
     @ObservedObject var speech: SpeechService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var compactInputActive = false
-    @State private var compactBalloonVisible = true
+    @State private var compactBalloonVisible = false
+    @State private var balloonAutoHideTask: Task<Void, Never>?
     @State private var pasteMonitor: Any?
     @State private var pushToTalk: PushToTalkMonitor?
     @State private var voiceActionMonitor: VoiceActionMonitor?
@@ -79,7 +80,10 @@ struct ContentView: View {
     ]
 
     private var clippyMood: ClippyMood {
-        if speech.isListening { return .listening }
+        if speech.isListening || viewModel.voiceListener.isHearingSpeech { return .listening }
+        // Action-driven mascot graphic from FreefallEngine (writing, clicking,
+        // opening, pointing, celebrating) — falls back cleanly to default idle.
+        if let actionMood = viewModel.freefall.activeActionMood { return actionMood }
         // Before `.thinking`: a streamed reply reacts while it's still
         // arriving, and isLoading stays true until the stream ends.
         if let feeling = viewModel.feeling { return .feeling(feeling) }
@@ -142,6 +146,18 @@ struct ContentView: View {
         .onChange(of: speech.transcript) { _, newValue in
             applyDictationToDraft(newValue)
         }
+        .onChange(of: viewModel.messages.last?.id) { _, _ in
+            guard !viewModel.isExpanded,
+                  let latest = viewModel.messages.last,
+                  latest.role == .assistant else { return }
+            showBriefCompactBalloon(for: 5)
+        }
+        .onChange(of: compactInputActive) { _, active in
+            if active {
+                balloonAutoHideTask?.cancel()
+                balloonAutoHideTask = nil
+            }
+        }
         .onAppear {
             installPasteMonitor()
             installPushToTalkMonitor()
@@ -182,6 +198,7 @@ struct ContentView: View {
     private var expandedAssistant: some View {
         VStack(spacing: 0) {
             header
+            FreefallModeBar(freefall: viewModel.freefall, voiceListener: viewModel.voiceListener)
             // Keep the transcript on the same grey dialog face as the rest
             // of the assistant. The compact Office-style reference uses a
             // continuous surface, not a modern white chat canvas.
@@ -196,10 +213,12 @@ struct ContentView: View {
                     conversation
                 }
             }
-            .background(RetroPalette.face)
-            .retroBevel(.staticEdge)
-            .padding(.horizontal, 5)
-            .padding(.top, 4)
+            .background(RetroPalette.fieldBackground)
+            .retroBevel(.sunken)
+            .padding(.horizontal, 6)
+            .padding(.top, 5)
+            FreefallConfirmationBanner(freefall: viewModel.freefall)
+            FreefallLiveStepsBanner(freefall: viewModel.freefall)
             if let plan = viewModel.pendingScreenPlan {
                 screenPlanBanner(plan)
             }
@@ -243,23 +262,31 @@ struct ContentView: View {
                     .frame(height: 218)
             }
 
-            Group {
-                if viewModel.animateClippy && !reduceMotion {
-                    AnimatedClippyView(mood: clippyMood)
-                } else {
-                    StaticClippyView()
-                }
-            }
+            FloatingMascotView(
+                freefall: viewModel.freefall,
+                voiceListener: viewModel.voiceListener,
+                animate: viewModel.animateClippy,
+                reduceMotion: reduceMotion,
+                baseMood: clippyMood
+            )
                 .frame(width: 110, height: 110)
                 .offset(x: 31)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    balloonAutoHideTask?.cancel()
+                    balloonAutoHideTask = nil
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                        setCompactBalloonVisible(!compactBalloonVisible)
+                        let next = !compactBalloonVisible
+                        compactInputActive = next
+                        compactInputFocused = next
+                        setCompactBalloonVisible(next)
                     }
                 }
                 .onTapGesture(count: 2) { viewModel.setExpanded(true) }
                 .help(compactBalloonVisible ? "Hide balloon; double-click to open chat" : "Show balloon")
+
+            FloatingMicBadge(voiceListener: viewModel.voiceListener)
+                .offset(x: 31, y: -4)
         }
         // Take the balloon's ideal height rather than whatever the window
         // currently proposes: squeezed to the proposal it reported the
@@ -326,6 +353,8 @@ struct ContentView: View {
                 compactActivityRow
             }
 
+            FreefallConfirmationBanner(freefall: viewModel.freefall)
+
             if let action = viewModel.pendingScreenAction {
                 compactScreenConfirmation(action)
             }
@@ -365,16 +394,12 @@ struct ContentView: View {
                         onSubmit: sendCompactMessage,
                         onPasteAttachment: viewModel.importPasteboardAttachments
                     )
-                        .foregroundStyle(.black)
+                        .foregroundStyle(RetroPalette.text)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .frame(minHeight: 16)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 2))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 2)
-                                .stroke(Color.gray.opacity(0.8), lineWidth: 1)
-                        )
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 20)
+                        .background(RetroPalette.fieldBackground)
+                        .retroBevel(.sunken)
 
                     Button(viewModel.isLoading ? "Stop" : "Send") {
                         if viewModel.isLoading {
@@ -383,16 +408,13 @@ struct ContentView: View {
                             sendCompactMessage()
                         }
                     }
-                    .buttonStyle(ClassicButtonStyle())
+                    .buttonStyle(RetroButtonStyle(minWidth: 52, compact: true))
                     .disabled(
                         (viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                          && viewModel.pendingAttachments.isEmpty)
                         && !viewModel.isLoading
                     )
                 }
-
-            } else {
-                compactMenu
             }
             }
         }
@@ -815,6 +837,27 @@ struct ContentView: View {
         }
     }
 
+    private func showBriefCompactBalloon(for seconds: TimeInterval) {
+        balloonAutoHideTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            setCompactBalloonVisible(true)
+        }
+        balloonAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            // Keep open if the user started typing, expanded chat, or a confirmation is pending
+            guard !viewModel.isExpanded,
+                  !compactInputActive,
+                  !viewModel.isLoading,
+                  viewModel.freefall.pendingConfirmation == nil,
+                  viewModel.pendingScreenAction == nil,
+                  viewModel.pendingScreenPlan == nil else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                setCompactBalloonVisible(false)
+            }
+        }
+    }
+
     private func setCompactBalloonVisible(_ visible: Bool) {
         // Restore normal hit testing before presenting the balloon, so its first
         // frame is already interactive. When hiding, leave it interactive until
@@ -866,23 +909,13 @@ struct ContentView: View {
         }
         if viewModel.isLoading || viewModel.isRunningVoiceAction { return viewModel.activityMessage }
         if viewModel.activityMessage.hasPrefix("Stopped") { return viewModel.activityMessage }
-        if !compactInputActive {
-            switch compactPanel {
-            case .home:
-                return "It looks like you could use some help. What would you like to do?"
-            case .sessions:
-                return "Pick up where you left off. I’ll reopen the session in Terminal."
-            case .open:
-                return "What should I open for you?"
-            }
-        }
         if speech.isSpeaking, let last = viewModel.messages.last {
             return ResponsePresentation.compactText(last.content)
         }
         if let last = viewModel.messages.last, last.role == .assistant {
             return ResponsePresentation.compactText(last.content)
         }
-        return "Hi! I am \(viewModel.character.title), your desktop assistant. Would you like some assistance today?"
+        return "Hi! I’m \(viewModel.character.title). Just talk or type to get started."
     }
 
     /// Title bar plus toolbar, in that order — the arrangement every window of
@@ -1000,7 +1033,7 @@ struct ContentView: View {
     private func conversationScroll(_ proxy: ScrollViewProxy) -> some View {
         GeometryReader { viewport in
             ScrollView {
-                LazyVStack(spacing: 4) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(viewModel.visibleMessages.enumerated()), id: \.element.id) { index, message in
                         MessageBubble(
                             message: message,
@@ -1551,49 +1584,73 @@ private struct MessageBubble: View {
     /// paperclips down the transcript.
     var showsPortrait = true
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        return f
+    }()
+
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            if message.role == .assistant {
-                // The slot is kept even when the portrait is hidden, so
-                // messages in a run stay aligned with the one that has it.
-                Group {
-                    if showsPortrait {
-                        ClippyPortrait()
-                    } else {
-                        Color.clear
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                if message.role == .assistant {
+                    Group {
+                        if showsPortrait {
+                            ClippyPortrait()
+                        } else {
+                            Color.clear
+                        }
                     }
+                    .frame(width: 24, height: 24)
+                } else {
+                    Rectangle()
+                        .fill(RetroPalette.titleBar)
+                        .frame(width: 3)
+                        .padding(.vertical, 2)
                 }
-                .frame(width: 22)
-            } else {
-                Image(systemName: "questionmark.circle")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 22, height: 18, alignment: .top)
-            }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(message.role == .user ? "You" : assistantTitle)
-                    .font(RetroPalette.font(9, bold: true))
-                    .foregroundStyle(message.role == .user ? RetroPalette.titleBar : RetroPalette.text)
-                Group {
-                    if message.role == .assistant {
-                        MarkdownMessageText(content: message.content)
-                    } else {
-                        Text(message.content)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(message.role == .user ? "You" : assistantTitle)
+                            .font(RetroPalette.font(11, bold: true))
+                            .foregroundStyle(
+                                message.role == .user
+                                    ? RetroPalette.titleBar
+                                    : RetroPalette.errorText
+                            )
+                        Text(Self.timeFormatter.string(from: message.createdAt))
+                            .font(RetroPalette.font(9))
+                            .foregroundStyle(RetroPalette.disabledText)
+                        Spacer(minLength: 0)
                     }
+
+                    Group {
+                        if message.role == .assistant {
+                            MarkdownMessageText(content: message.content)
+                        } else {
+                            Text(message.content)
+                        }
+                    }
+                    .font(RetroPalette.font(11.5))
+                    .lineSpacing(2)
+                    .foregroundStyle(RetroPalette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                 }
             }
-            .textSelection(.enabled)
-                .font(RetroPalette.font(10))
-                .lineSpacing(1)
-                .padding(.horizontal, 1)
-                .padding(.vertical, 2)
-                .background(message.role == .user ? RetroPalette.light : Color.clear)
-                .retroBevel(message.role == .user ? .staticEdge : .none)
-                .foregroundStyle(RetroPalette.text)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                message.role == .user
+                    ? Color(red: 0.945, green: 0.962, blue: 0.992) // subtle Win98 pale blue wash
+                    : RetroPalette.fieldBackground
+            )
 
-            Spacer(minLength: 0)
+            Rectangle()
+                .fill(Color(red: 0.88, green: 0.88, blue: 0.88))
+                .frame(height: 1)
         }
-        .frame(maxWidth: .infinity)
     }
 }
 
@@ -2033,7 +2090,14 @@ struct SettingsView: View {
             GroupBox("Model and behavior") {
                 VStack(alignment: .leading, spacing: 12) {
                     if viewModel.provider.needsAPIKey {
-                        TextField("Model", text: $viewModel.model)
+                        if !viewModel.provider.suggestedModels.isEmpty {
+                            RetroRadioGroup(
+                                options: viewModel.provider.suggestedModels.map { ($0, $0) },
+                                selection: $viewModel.model
+                            )
+                        }
+                        TextField("Or type any model ID", text: $viewModel.model)
+                            .autocorrectionDisabled()
                     } else if viewModel.provider.needsLocalServerConfig {
                         Text("Model and server URL are set above, under Local server.")
                             .font(RetroPalette.font(11))
@@ -2063,6 +2127,8 @@ struct SettingsView: View {
                 }
                 .padding(8)
             }
+
+            FreefallSettingsSection()
 
             // Memory the user can't see is memory they can't correct, so
             // every stored fact is listed verbatim and individually

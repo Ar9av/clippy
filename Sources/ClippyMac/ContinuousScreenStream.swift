@@ -1,0 +1,286 @@
+import AppKit
+import ApplicationServices
+import ClippyCore
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+/// Continuous, change-gated ScreenCaptureKit frame stream modeled after
+/// Freefall's `Capture.swift` + `FrameGate` + fail-closed `SecureFieldMask`.
+/// Keeps the latest downscaled JPEG frame in memory so requests start with
+/// ~0ms capture latency instead of blocking on screenshot + PNG + disk + OCR.
+final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    struct CapturedFrame: Sendable {
+        let jpegData: Data
+        let pixelSize: CGSize
+        let displayFrame: CGRect
+        let timestamp: TimeInterval
+        let changedRect: CGRect?
+    }
+
+    private let lock = NSLock()
+    private let gate = FrameGate(gridWidth: 256, gridHeight: 160, lumaThreshold: 6, heartbeatInterval: 1.0)
+    private let history = FrameHistory(maxEntries: 32, staleAgeSeconds: 1.5, staleRadiusPixels: 48)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let sampleQueue = DispatchQueue(label: "com.ar9av.clippy.screenstream", qos: .userInitiated)
+
+    private var stream: SCStream?
+    private var latest: CapturedFrame?
+    private var displayFrame: CGRect = .zero
+    private var isRunning = false
+    private var privateAppBundleID: String?
+
+    let maxEdge: CGFloat = 1280
+    let jpegQuality: CGFloat = 0.72
+
+    var latestFrame: CapturedFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest
+    }
+
+    var running: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isRunning
+    }
+
+    func isPixelStale(point: CGPoint, baseTimestamp: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return history.isStale(
+            point: point,
+            baseTimestamp: baseTimestamp,
+            now: Date().timeIntervalSinceReferenceDate
+        )
+    }
+
+    /// Starts (or restarts) the continuous change-gated screen stream.
+    /// When `privateAppBundleID` is set, only that app's windows are captured.
+    func start(privateAppBundleID: String? = nil) async {
+        guard CGPreflightScreenCaptureAccess() else { return }
+
+        let alreadySame = lock.withLock { isRunning && self.privateAppBundleID == privateAppBundleID }
+        if alreadySame { return }
+
+        await stop()
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let mainDisplayID = CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+                return
+            }
+
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let filter: SCContentFilter
+            if let bundleID = privateAppBundleID {
+                // Fail closed in Private mode: if the chosen app isn't running,
+                // never fall back to capturing the whole display.
+                guard let targetApp = content.applications.first(where: { $0.bundleIdentifier == bundleID }) else {
+                    lock.withLock {
+                        self.latest = nil
+                        self.privateAppBundleID = bundleID
+                    }
+                    return
+                }
+                filter = SCContentFilter(display: display, including: [targetApp], exceptingWindows: [])
+            } else {
+                let excluded = content.applications.filter { $0.processID == ownPID }
+                filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+            }
+
+            let config = SCStreamConfiguration()
+            let scale = min(1.0, maxEdge / max(CGFloat(display.width), CGFloat(display.height)))
+            config.width = max(2, Int((CGFloat(display.width) * scale).rounded()) & ~1)
+            config.height = max(2, Int((CGFloat(display.height) * scale).rounded()) & ~1)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 4) // 4 FPS like Freefall
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.showsCursor = true
+            config.queueDepth = 3
+
+            let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+            try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+            try await newStream.startCapture()
+
+            lock.withLock {
+                self.stream = newStream
+                self.displayFrame = display.frame
+                self.privateAppBundleID = privateAppBundleID
+                self.isRunning = true
+                self.gate.reset()
+                self.history.clear()
+            }
+        } catch {
+            // Stream startup can fail transiently if permissions aren't granted yet;
+            // on-demand capture remains available as a fallback.
+        }
+    }
+
+    func stop() async {
+        let existing: SCStream? = lock.withLock {
+            let s = stream
+            stream = nil
+            isRunning = false
+            return s
+        }
+
+        if let existing {
+            try? await existing.stopCapture()
+        }
+    }
+
+    /// Returns the cached live frame if fresh (< 3s old), otherwise captures a
+    /// single fast JPEG frame on demand without touching disk.
+    func freshFrame(privateAppBundleID: String? = nil) async -> CapturedFrame? {
+        if Self.isFocusedElementSecure() {
+            return nil
+        }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        let cachedMatchesScope = lock.withLock { self.privateAppBundleID == privateAppBundleID }
+        if cachedMatchesScope, let cached = latestFrame, (now - cached.timestamp) < 3.0 {
+            return cached
+        }
+
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let mainDisplayID = CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+                return nil
+            }
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let filter: SCContentFilter
+            if let bundleID = privateAppBundleID {
+                // Fail closed in Private mode: never fall back to whole-screen capture.
+                guard let targetApp = content.applications.first(where: { $0.bundleIdentifier == bundleID }) else {
+                    lock.withLock { self.latest = nil }
+                    return nil
+                }
+                filter = SCContentFilter(display: display, including: [targetApp], exceptingWindows: [])
+            } else {
+                let excluded = content.applications.filter { $0.processID == ownPID }
+                filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+            }
+
+            let config = SCStreamConfiguration()
+            let scale = min(1.0, maxEdge / max(CGFloat(display.width), CGFloat(display.height)))
+            config.width = max(2, Int((CGFloat(display.width) * scale).rounded()) & ~1)
+            config.height = max(2, Int((CGFloat(display.height) * scale).rounded()) & ~1)
+            config.showsCursor = true
+
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard let jpeg = encodeJPEG(cgImage: cgImage) else { return nil }
+            let captured = CapturedFrame(
+                jpegData: jpeg,
+                pixelSize: CGSize(width: cgImage.width, height: cgImage.height),
+                displayFrame: display.frame,
+                timestamp: Date().timeIntervalSinceReferenceDate,
+                changedRect: nil
+            )
+            lock.withLock {
+                latest = captured
+            }
+            return captured
+        } catch {
+            return latestFrame
+        }
+    }
+
+    // MARK: - SCStreamOutput
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard type == .screen,
+              sampleBuffer.isValid,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // Fail-closed SecureFieldMask: never capture frames while a password
+        // field holds keyboard focus.
+        if Self.isFocusedElementSecure() {
+            return
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let now = Date().timeIntervalSinceReferenceDate
+
+        let eval = gate.evaluateBGRA(
+            bytes: baseAddress.assumingMemoryBound(to: UInt8.self),
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            at: now
+        )
+        guard eval.shouldEmit else { return }
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let jpeg = encodeJPEG(cgImage: cgImage) else { return }
+
+        lock.lock()
+        let frameRect = displayFrame
+        history.record(timestamp: now, changedRect: eval.changedRect)
+        latest = CapturedFrame(
+            jpegData: jpeg,
+            pixelSize: CGSize(width: width, height: height),
+            displayFrame: frameRect,
+            timestamp: now,
+            changedRect: eval.changedRect
+        )
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        isRunning = false
+        self.stream = nil
+        lock.unlock()
+    }
+
+    // MARK: - Helpers
+
+    private func encodeJPEG(cgImage: CGImage) -> Data? {
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(
+            using: .jpeg,
+            properties: [.compressionFactor: jpegQuality]
+        )
+    }
+
+    /// Fail-closed check: returns `true` when the currently focused AX element
+    /// is a secure/password field.
+    private static func isFocusedElementSecure() -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        )
+        guard status == .success, let focusedRef else { return false }
+        let element = focusedRef as! AXUIElement
+
+        var roleRef: CFTypeRef?
+        var subroleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef)
+
+        let role = (roleRef as? String) ?? ""
+        let subrole = (subroleRef as? String) ?? ""
+        return AutomationSafety.isSecureField(role: role, subrole: subrole)
+    }
+}

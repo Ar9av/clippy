@@ -137,9 +137,24 @@ final class ScreenAwarenessService {
             requestPermissions()
             throw ScreenAwarenessError.screenRecordingPermission
         }
-        guard let application = topmostExternalApplication(includeRestricted: true)
-                ?? lastExternalApplication else {
-            throw ScreenAwarenessError.noExternalApp
+        let privateBundleID = UserDefaults.standard.string(forKey: "privateAppBundleID")
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        let application: NSRunningApplication
+        if let privateBundleID {
+            // Fail closed in Private mode: never capture another app or the whole desktop.
+            guard let scoped = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == privateBundleID
+            }) else {
+                throw ScreenAwarenessError.appNotFound(privateBundleID)
+            }
+            application = scoped
+        } else {
+            guard let resolved = topmostExternalApplication(includeRestricted: true)
+                    ?? lastExternalApplication else {
+                throw ScreenAwarenessError.noExternalApp
+            }
+            application = resolved
         }
         // Only remember this as the action-resolution fallback when it's a
         // legitimate target. `lastExternalApplication` also backs
@@ -182,15 +197,25 @@ final class ScreenAwarenessService {
         let ownWindows = content.windows.filter {
             $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
         }
+        let scopedSCApp: SCRunningApplication? = privateBundleID.flatMap { bid in
+            content.applications.first { $0.bundleIdentifier == bid }
+        }
+        let displaysToCapture = privateBundleID != nil ? [anchorDisplay] : content.displays
         var displayShots: [DisplayShot] = []
         var anchorImage: CGImage?
-        for display in content.displays {
+        for display in displaysToCapture {
             let isAnchor = display.displayID == anchorDisplay.displayID
             let url = directory.appendingPathComponent(
                 "Screen-\(identifier)-\(display.displayID).png"
             )
             do {
-                let (shot, fullImage) = try await captureDisplay(display, to: url, isAnchor: isAnchor, excluding: ownWindows)
+                let (shot, fullImage) = try await captureDisplay(
+                    display,
+                    to: url,
+                    isAnchor: isAnchor,
+                    excluding: ownWindows,
+                    onlyApplication: scopedSCApp
+                )
                 if isAnchor { anchorImage = fullImage }
                 // Anchor first, so a consumer taking one image gets the one
                 // being acted on.
@@ -270,12 +295,14 @@ final class ScreenAwarenessService {
         )
     }
 
-    /// Captures one display whole, downscales it, and writes it out.
+    /// Captures one display whole (or only `onlyApplication` in Private mode),
+    /// downscales it, and writes it out.
     private func captureDisplay(
         _ display: SCDisplay,
         to url: URL,
         isAnchor: Bool,
-        excluding ownWindows: [SCWindow]
+        excluding ownWindows: [SCWindow],
+        onlyApplication: SCRunningApplication? = nil
     ) async throws -> (DisplayShot, CGImage) {
         let screen = NSScreen.screens.first { $0.frame.intersects(display.frame) }
         let backingScale = screen?.backingScaleFactor ?? 2
@@ -285,10 +312,15 @@ final class ScreenAwarenessService {
         configuration.showsCursor = false
         configuration.capturesAudio = false
 
+        let filter: SCContentFilter
+        if let onlyApplication {
+            filter = SCContentFilter(display: display, including: [onlyApplication], exceptingWindows: [])
+        } else {
+            filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+        }
+
         let image = try await SCScreenshotManager.captureImage(
-            // Everything but Clippy itself: the point of a full-display shot
-            // is to show what is actually there, including other apps.
-            contentFilter: SCContentFilter(display: display, excludingWindows: ownWindows),
+            contentFilter: filter,
             configuration: configuration
         )
         // See `downscaledForModel` — encoding a full 4K display at native

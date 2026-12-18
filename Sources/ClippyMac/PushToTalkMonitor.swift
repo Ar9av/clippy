@@ -114,7 +114,8 @@ final class PushToTalkMonitor {
     /// F-key/arrow, which macOS tags with .function — made chords never match.
     private static let chordMask: NSEvent.ModifierFlags = [.command, .option, .shift, .control]
 
-    private static let holdThreshold = Duration.milliseconds(500)
+    private static let holdThreshold = Duration.milliseconds(320)
+    private static let keyChordHoldThreshold = Duration.milliseconds(120)
 
     private let shortcut: (DictationRoute) -> DictationShortcut
     private let start: (DictationRoute) -> Void
@@ -299,8 +300,9 @@ final class PushToTalkMonitor {
         Self.logger.debug("Push-to-talk chord detected; arming")
         armingTask?.cancel()
         armingRoute = held
+        let delay = shortcut(for: held).keyCode != nil ? Self.keyChordHoldThreshold : Self.holdThreshold
         armingTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.holdThreshold)
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             self.armingTask = nil
             self.armingRoute = nil
