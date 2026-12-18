@@ -5,8 +5,21 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 ### Added
 
+- **Freefall-inspired fast voice & screen engine (pure Swift).**
+  - **Zero-LLM instant commands (`< 1 ms`)**: `"scroll down"`, `"a little more"`, `"next tab"`, `"zoom in"`, `"open Safari"`, `"open github.com"`, `"click"`, `"type hello"`, `"press cmd+t"`, `"can you hear me?"` run locally with no model call and no API key.
+  - **Always-on continuous microphone (`Right ⌘`)**: Tap **Right Command** alone from any app (or click the floating Win98 LED mic badge) to toggle hands-free listening via pure-Swift adaptive `EnergyVAD` + on-device Parakeet v3 / Whisper / Apple Speech, with echo guard and optional wake word.
+  - **Continuous change-gated screen stream**: 4 FPS `ScreenCaptureKit` capture with `256×160` luma `FrameGate`, stale-pixel guard, fail-closed `AXSecureTextField` masking, and optional **Private App Mode** (fail-closed single-app capture across both streaming and plain chat).
+  - **Line-by-line SSE streaming planner**: Streams compact one-command-per-line actions over raw `URLSession.bytes` with prioritized `#1..#N` AX element indexing and no "Run plan" interruptions.
+  - **Four execution modes**: **Drive** (default, with user mouse/keyboard takeover detection and assistive pointer tolerance), **Background** (AX-first & AX menu-bar shortcuts without moving your cursor), **Dry-run**, and **Guide** (grounded click-through Win98 callouts).
+  - **New AI providers**: Added **Google Gemini**, **OpenRouter**, and **DeepSeek** alongside OpenAI, Anthropic, Local (Ollama/LM Studio), Claude Code, and Codex.
+  - **Global `Esc ×2` kill switch** and 10-second Win98 confirmation banners for irreversible actions.
+  - **Action-driven mascot animations** (writing, clicking, opening, pointing, listening, celebrating, alert) with automatic idle fallback, plus a 5-second auto-hiding compact speech bubble on new replies.
+  - **Local JSONL action & timing logs**: Daily logs at `~/Library/Application Support/Clippy/logs/actions-YYYY-MM-DD.jsonl` with a one-click **Open Logs…** button in Settings.
+- **Redesigned Windows 98 Chat UI & Onboarding Wizard**: Crisp white sunken chat pane, classic Win98 speaker headers and timestamps, Win98 mode toolbar, Win98 radio Screen Scope, and Win98 first-run Setup Wizard.
 - **Clippy reacts to its own replies.** The model opens each answer with a
   hidden `[[CLIPPY_FEEL: …]]` marker (happy, excited, curious, confused, sad,
   surprised, proud, or neutral) and the character plays a matching reaction,
