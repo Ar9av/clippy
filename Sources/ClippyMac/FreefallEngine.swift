@@ -216,11 +216,18 @@ final class FreefallEngine: ObservableObject {
         for (idx, command) in match.commands.enumerated() {
             if Task.isCancelled { return "Stopped." }
             liveSteps[idx].status = .running
+            var clickTarget = executor.clickTarget(
+                for: command, mode: mode, pid: targetPID, table: nil,
+                frameSize: displayFrame.size, displayFrame: displayFrame
+            )
+            // "Click here" is the user pointing at it, so it needs no name.
+            clickTarget?.isIdentified = true
             let verdict = CommandSafetyGate.evaluate(
                 command,
                 mode: mode,
                 appName: activeApp,
-                elements: nil
+                elements: nil,
+                clickTarget: clickTarget
             )
 
             switch verdict {
@@ -392,7 +399,11 @@ final class FreefallEngine: ObservableObject {
                         cmd,
                         mode: mode,
                         appName: scan.appName,
-                        elements: scan.table
+                        elements: scan.table,
+                        clickTarget: executor.clickTarget(
+                            for: cmd, mode: mode, pid: scan.table.pid, table: didActThisTurn ? nil : scan.table,
+                            frameSize: frameSize, displayFrame: displayFrame
+                        )
                     )
 
                     let target = FastCommandExecutor.targetRect(

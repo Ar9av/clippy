@@ -118,6 +118,12 @@ public struct IndexedElementTable: Equatable, Sendable {
         elements.first { $0.id == index }
     }
 
+    /// The innermost listed control covering a global top-left point.
+    public func smallestElement(at point: CGPoint) -> IndexedElement? {
+        elements.filter { $0.frame.contains(point) }
+            .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+
     /// Compact block included in the streaming planner prompt.
     public var promptBlock: String {
         guard !elements.isEmpty else { return "(no indexed controls)" }

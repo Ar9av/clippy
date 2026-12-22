@@ -18,6 +18,10 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
   act on, on whichever screen it is.
 - The always-on mic transcribes during the pause that ends a sentence instead of
   after it, so commands start about 150 ms sooner with Parakeet.
+- Clicks by screen position now follow the same rules as named buttons: Clippy
+  asks before Send or Delete, refuses password fields, and asks when it can't
+  tell what is at the spot. Native password fields are also recognised in the
+  list of controls, where they used to look like ordinary text fields.
 - A menu bar icon, and **⌥⇧Space** to ask Clippy something from any app.
 - Setup explains what leaves your Mac, asks what Clippy may do and offers a
   practice click. New installs start in Dry-run; existing ones are unchanged.

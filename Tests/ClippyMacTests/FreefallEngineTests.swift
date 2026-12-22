@@ -151,6 +151,36 @@ final class FreefallEngineTests: XCTestCase {
         }
     }
 
+    func testCoordinateClicksFollowTheSameRulesAsNamedButtons() {
+        func verdict(_ command: FreefallCommand, _ target: ClickTarget?) -> String {
+            switch CommandSafetyGate.evaluate(command, mode: .drive, appName: "Mail", elements: nil, clickTarget: target) {
+            case .allow: "allow"
+            case .confirm: "confirm"
+            case .deny: "deny"
+            }
+        }
+        let click = FreefallCommand.click(x: 5, y: 5, button: .left, count: 1)
+        let send = ClickTarget(labels: ["arrow", "Send"], isIdentified: true)
+        for command in [click, .doubleClick(x: 5, y: 5)] {
+            XCTAssertEqual(verdict(command, send), "confirm")
+            XCTAssertEqual(verdict(command, ClickTarget(labels: ["Search"], isIdentified: true)), "allow")
+            XCTAssertEqual(verdict(command, ClickTarget(labels: ["Toolbar"], isIdentified: false)), "confirm")
+            XCTAssertEqual(verdict(command, nil), "confirm", "an unanswered lookup must not pass")
+            XCTAssertEqual(verdict(command, ClickTarget(labels: [], isIdentified: true, isSecure: true)), "deny")
+        }
+        let table = IndexedElementTable(generation: 1, appName: "Mail", pid: 1, elements: [
+            IndexedElement(id: 1, label: "Row", role: "Row", frame: CGRect(x: 0, y: 0, width: 400, height: 40), enabled: true),
+            IndexedElement(id: 2, label: "Delete", role: "Button", frame: CGRect(x: 350, y: 5, width: 30, height: 30), enabled: true)
+        ])
+        XCTAssertEqual(table.smallestElement(at: CGPoint(x: 360, y: 20))?.label, "Delete")
+        XCTAssertEqual(table.smallestElement(at: CGPoint(x: 20, y: 20))?.label, "Row")
+        XCTAssertNil(table.smallestElement(at: CGPoint(x: 20, y: 90)))
+
+        // A drag with no movement is a click, but canvas drags have no name.
+        XCTAssertEqual(verdict(.drag(x1: 5, y1: 5, x2: 5, y2: 5), send), "confirm")
+        XCTAssertEqual(verdict(.drag(x1: 5, y1: 5, x2: 90, y2: 90), nil), "allow")
+    }
+
     // MARK: - SafetyKillSwitch & Takeover
 
     func testEscTwiceAndAssistivePointerTolerance() {

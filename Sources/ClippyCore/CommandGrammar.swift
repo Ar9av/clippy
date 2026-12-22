@@ -370,6 +370,21 @@ public enum CommandGateVerdict: Equatable, Sendable {
     case deny(reason: String)
 }
 
+/// What Accessibility reports at the point a coordinate click would land on.
+public struct ClickTarget: Equatable, Sendable {
+    /// Every name found there: the control's own, its text, its groups'.
+    public var labels: [String]
+    /// Whether the control itself could be named, not just something around it.
+    public var isIdentified: Bool
+    public var isSecure: Bool
+
+    public init(labels: [String], isIdentified: Bool, isSecure: Bool = false) {
+        self.labels = labels
+        self.isIdentified = isIdentified
+        self.isSecure = isSecure
+    }
+}
+
 public enum CommandSafetyGate {
     /// Hard-blocked OS chords that lock, log out, or force-quit.
     private static let hardBlockedChords: Set<String> = [
@@ -401,7 +416,8 @@ public enum CommandSafetyGate {
         _ command: FreefallCommand,
         mode: ExecutionMode,
         appName: String,
-        elements: IndexedElementTable?
+        elements: IndexedElementTable?,
+        clickTarget: ClickTarget? = nil
     ) -> CommandGateVerdict {
         // Guide mode refuses every acting command unconditionally.
         if mode == .guide && command.isActingCommand {
@@ -486,6 +502,19 @@ public enum CommandSafetyGate {
             return .allow
 
         case .click, .doubleClick, .drag:
+            let app = appName.isEmpty ? "the current app" : appName
+            if clickTarget?.isSecure == true {
+                return .deny(reason: "Clippy refuses to interact with password or secure fields.")
+            }
+            if let label = clickTarget?.labels.first(where: AutomationSafety.isFinalAction) {
+                return .confirm(reason: "Click “\(label)” in \(app)?")
+            }
+            // A drag on a canvas has nothing to name; a click that can't be
+            // named might be a Send button.
+            if case .drag = command { return .allow }
+            guard clickTarget?.isIdentified == true else {
+                return .confirm(reason: "Clippy can't tell what is at this spot in \(app). Click it anyway?")
+            }
             return .allow
         }
     }

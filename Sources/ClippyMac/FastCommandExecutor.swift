@@ -87,11 +87,14 @@ final class FastCommandExecutor {
 
             if actionableRoles.contains(rawRole) {
                 if let frame = axFrame(of: current.el), frame.width >= 4, frame.height >= 4 {
-                    let cleanRole = rawRole.replacingOccurrences(of: "AX", with: "")
-                    let label = axLabel(of: current.el) ?? cleanRole
                     let enabled = axBool(of: current.el, attr: kAXEnabledAttribute as CFString) ?? true
                     let focused = axBool(of: current.el, attr: kAXFocusedAttribute as CFString) ?? false
-                    let secure = AutomationSafety.isSecureField(role: rawRole, subrole: "")
+                    // Native password fields are an AXTextField with a secure subrole.
+                    let secure = AutomationSafety.isSecureField(
+                        role: rawRole, subrole: axString(of: current.el, attr: kAXSubroleAttribute as CFString) ?? ""
+                    )
+                    let cleanRole = secure ? "SecureTextField" : rawRole.replacingOccurrences(of: "AX", with: "")
+                    let label = axLabel(of: current.el) ?? cleanRole
                     let value = secure ? nil : axString(of: current.el, attr: kAXValueAttribute as CFString)
                     let summary = ScreenElementSummary(
                         id: UUID(),
@@ -181,6 +184,92 @@ final class FastCommandExecutor {
         default:
             return nil
         }
+    }
+
+    /// Names what a coordinate click would press, read at the moment of the
+    /// click because earlier steps may have changed the screen. `table` fills
+    /// in for apps that answer with a bare container, as Chromium often does;
+    /// pass nil once it may be out of date.
+    func clickTarget(
+        for command: FreefallCommand, mode: ExecutionMode, pid: Int32, table: IndexedElementTable?,
+        frameSize: CGSize, displayFrame: CGRect
+    ) -> ClickTarget? {
+        let point: CGPoint
+        var toApp = false
+        switch command {
+        case .click(let x, let y, _, _):
+            point = Self.screenPoint(x, y, frameSize: frameSize, displayFrame: displayFrame)
+            toApp = mode == .background && pid > 0 // Posted to that app, whatever covers it.
+        case .doubleClick(let x, let y), .drag(let x, let y, _, _):
+            point = Self.screenPoint(x, y, frameSize: frameSize, displayFrame: displayFrame)
+        default:
+            return nil
+        }
+
+        func hit(_ root: AXUIElement) -> AXUIElement? {
+            var element: AXUIElement?
+            AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &element)
+            return element
+        }
+        var found = hit(toApp ? AXUIElementCreateApplication(pid) : AXUIElementCreateSystemWide())
+        var owner: pid_t = 0
+        if let found { AXUIElementGetPid(found, &owner) }
+        if owner == ProcessInfo.processInfo.processIdentifier, pid > 0 {
+            found = hit(AXUIElementCreateApplication(pid)) // Clippy steps aside before clicking.
+        }
+
+        let fields: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXScrollBar"]
+        let controls: Set<String> = [
+            "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
+            "AXMenuBarItem", "AXLink", "AXTab", "AXDisclosureTriangle", "AXDockItem", "AXCell", "AXRow"
+        ]
+        let containers: Set<String> = ["AXWindow", "AXSheet", "AXWebArea", "AXScrollArea", "AXApplication"]
+        var target = ClickTarget(labels: [], isIdentified: false)
+        for depth in 0..<8 {
+            guard let element = found else { break }
+            AXUIElementSetMessagingTimeout(element, 0.25)
+            let role = axString(of: element, attr: kAXRoleAttribute as CFString) ?? ""
+            let subrole = axString(of: element, attr: kAXSubroleAttribute as CFString) ?? ""
+            if AutomationSafety.isSecureField(role: role, subrole: subrole) {
+                return ClickTarget(labels: [], isIdentified: true, isSecure: true)
+            }
+            // Clicking into a field only places the cursor, whatever it says.
+            if fields.contains(role) { return ClickTarget(labels: [], isIdentified: true) }
+            if containers.contains(role) { break }
+
+            var names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
+                .compactMap { axString(of: element, attr: $0 as CFString) }
+            if role == "AXStaticText", let text = axString(of: element, attr: kAXValueAttribute as CFString) {
+                names.append(text)
+            }
+            if names.isEmpty, controls.contains(role) { // A file row's name is on the text inside it.
+                var children: CFTypeRef?
+                AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
+                for child in (children as? [AXUIElement] ?? []).prefix(8) {
+                    let childRole = axString(of: child, attr: kAXRoleAttribute as CFString)
+                    guard childRole == "AXStaticText" || childRole == "AXTextField",
+                          let text = axString(of: child, attr: kAXValueAttribute as CFString) else { continue }
+                    names.append(text)
+                }
+            }
+            names = names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !names.isEmpty, depth == 0 || controls.contains(role) { target.isIdentified = true }
+            // A paragraph that mentions sending is not a Send button.
+            target.labels += names.filter { $0.count <= 80 }
+            if controls.contains(role) { break }
+
+            var parent: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parent)
+            found = parent.map { $0 as! AXUIElement }
+        }
+        if let listed = table?.smallestElement(at: point) {
+            if listed.isSecure { return ClickTarget(labels: [], isIdentified: true, isSecure: true) }
+            if listed.label != listed.role {
+                target.isIdentified = true
+                target.labels.append(listed.label)
+            }
+        }
+        return target
     }
 
     private nonisolated static func screenPoint(
