@@ -74,6 +74,15 @@ public enum AutomationSafety {
         return !trimmedText.isEmpty && !trimmedText.contains("\n")
     }
 
+    /// A field whose own name says it only searches: "Search", "Search YouTube".
+    /// Anything longer may be a form that also does something else.
+    public static func isSearchBox(named name: String) -> Bool {
+        let words = name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        // "Search & Replace" or "Search to add" changes something.
+        guard !name.contains("&"), Set(words).isDisjoint(with: ["and", "to", "or", "add", "replace"]) else { return false }
+        return words.first == "search" && words.count <= 3 && !isFinalAction(name)
+    }
+
     /// What this build will refuse, in the user's words rather than the
     /// policy's. Surfaced in Settings so the guardrail is inspectable without
     /// reading YAML.

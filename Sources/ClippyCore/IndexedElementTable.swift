@@ -68,9 +68,11 @@ public struct IndexedElement: Identifiable, Equatable, Sendable {
 
     /// Compact single-line representation for the streaming command planner.
     /// Keeps prompt token count small while preserving state, focus, and coords.
-    public var promptLine: String {
-        let cx = Int(frame.midX.rounded())
-        let cy = Int(frame.midY.rounded())
+    public var promptLine: String { promptLine(at: center) }
+
+    func promptLine(at point: CGPoint) -> String {
+        let cx = Int(point.x.rounded())
+        let cy = Int(point.y.rounded())
         var out = "#\(id) [\(role)] \"\(label)\" (\(cx),\(cy))"
         if let value, !isSecure {
             let trimmed = value
@@ -124,10 +126,18 @@ public struct IndexedElementTable: Equatable, Sendable {
             .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
     }
 
-    /// Compact block included in the streaming planner prompt.
-    public var promptBlock: String {
+    /// Compact block included in the streaming planner prompt, with positions
+    /// in the screenshot's pixels: that is what a click is given in, and the
+    /// screenshot is usually smaller than the display.
+    public func promptBlock(frameSize: CGSize, displayFrame: CGRect) -> String {
         guard !elements.isEmpty else { return "(no indexed controls)" }
-        return elements.map(\.promptLine).joined(separator: "\n")
+        let sx = displayFrame.width > 0 ? frameSize.width / displayFrame.width : 1
+        let sy = displayFrame.height > 0 ? frameSize.height / displayFrame.height : 1
+        return elements.map {
+            $0.promptLine(at: CGPoint(
+                x: ($0.center.x - displayFrame.minX) * sx, y: ($0.center.y - displayFrame.minY) * sy
+            ))
+        }.joined(separator: "\n")
     }
 
     /// Builds a prioritized `#1..#N` table from raw `ScreenElementSummary`

@@ -56,6 +56,17 @@ final class FreefallEngineTests: XCTestCase {
         XCTAssertNil(inXcode)
     }
 
+    @MainActor func testAnUnknownNameToOpenGoesToTheModel() async {
+        let engine = FreefallEngine()
+        let name = "open Zzqx Nowhere"
+        let asked = await engine.tryInstantCommand(name, canAskModel: true, mode: .background, privateAppBundleID: nil, onSpeak: { _ in })
+        XCTAssertNil(asked)
+        XCTAssertTrue(engine.needsModelToOpen)
+        let alone = await engine.tryInstantCommand(name, mode: .background, privateAppBundleID: nil, onSpeak: { _ in })
+        XCTAssertEqual(alone, "I couldn’t find an app called “Zzqx Nowhere”.")
+        XCTAssertFalse(engine.needsModelToOpen)
+    }
+
     func testInstantOpenBareDomainAndApp() {
         let pointer = CGPoint(x: 100, y: 100)
         let frame = CGSize(width: 1280, height: 800)

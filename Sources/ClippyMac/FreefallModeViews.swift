@@ -200,6 +200,7 @@ struct FreefallLiveStepsBanner: View {
 /// Windows 98 Settings section for Freefall-style execution modes, continuous
 /// screen capture, pointer takeover tolerance, and Private App Mode.
 struct FreefallSettingsSection: View {
+    @AppStorage(ActionLogger.savesScreenshotsKey) private var savesScreenshots = false
     @EnvironmentObject private var viewModel: ChatViewModel
 
     private var runningRegularApps: [NSRunningApplication] {
@@ -324,6 +325,14 @@ struct FreefallSettingsSection: View {
                         NSWorkspace.shared.open(ActionLogger.shared.logsDirectory)
                     }
                 }
+                Toggle("Save screenshots with the logs", isOn: $savesScreenshots)
+                    .onChange(of: savesScreenshots) { _, isOn in
+                        if !isOn { ActionLogger.shared.removeAllScreenshots() }
+                    }
+                Text("Keeps each picture of your screen that \(viewModel.character.title) sends to the model, to help work out what went wrong. They can show anything on your screen, including private messages. They stay on this Mac. Any over a day old are deleted whenever you use \(viewModel.character.title), and all of them when you turn this off.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(8)
         }

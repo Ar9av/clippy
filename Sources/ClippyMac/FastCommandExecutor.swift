@@ -54,9 +54,11 @@ final class FastCommandExecutor {
         AXUIElementSetMessagingTimeout(appElement, 0.25)
 
         var windowTitle = ""
+        var windowFrame: CGRect?
         var focusedWindowRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
            let winRef = focusedWindowRef {
+            windowFrame = axFrame(of: winRef as! AXUIElement)
             var titleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(winRef as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
                let t = titleRef as? String {
@@ -115,15 +117,22 @@ final class FastCommandExecutor {
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(current.el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
+                // A closed menu has no size. Its items can't be used, and there
+                // are enough of them to crowd out the page.
+                if rawRole == "AXMenu", axFrame(of: current.el)?.isEmpty ?? true { continue }
                 for child in children.prefix(80) {
                     queue.append((child, isOverlay))
                 }
             }
         }
 
-        // Prioritize overlay controls, then focused/editable/named controls, in reading order
+        func isInView(_ frame: CGRect) -> Bool { windowFrame?.intersects(frame) ?? true }
+        // Prioritize overlay controls, then what is in view, then focused/editable/named controls, in reading order
         let ranked = collected.sorted { a, b in
             if a.overlay != b.overlay { return a.overlay }
+            // What the user can see comes before what is scrolled away.
+            let seenA = isInView(a.summary.frame), seenB = isInView(b.summary.frame)
+            if seenA != seenB { return seenA }
             let rowA = Int(a.summary.frame.midY / 24)
             let rowB = Int(b.summary.frame.midY / 24)
             if rowA != rowB { return rowA < rowB }
@@ -295,6 +304,9 @@ final class FastCommandExecutor {
         AXUIElementSetMessagingTimeout(field, 0.25)
         if axString(of: field, attr: kAXRoleAttribute as CFString) == "AXSearchField"
             || axString(of: field, attr: kAXSubroleAttribute as CFString) == "AXSearchField" { return true }
+        // Web search boxes, YouTube's included, are ordinary fields named "Search".
+        if ["AXTextField", "AXComboBox"].contains(axString(of: field, attr: kAXRoleAttribute as CFString) ?? ""),
+           AutomationSafety.isSearchBox(named: axLabel(of: field) ?? "") { return true }
         return AutomationSafety.isSafeAddressBarSubmit(
             target: axLabel(of: field) ?? "",
             text: axString(of: field, attr: kAXValueAttribute as CFString) ?? ""

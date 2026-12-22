@@ -301,6 +301,7 @@ final class ChatViewModel: ObservableObject {
             if self.speech.isSpeaking { return .speaking }
             return self.isLoading || self.isRunningScreenPlan || self.freefall.isRunning ? .stopOnly : .commands
         }
+        ActionLogger.shared.removeOldScreenshots()
         voiceListener.onStop = { [weak self] in self?.stopEverything() }
         voiceListener.characterName = { [weak self] in self?.character.title ?? "Clippy" }
         voiceListener.requireWakeWord = { [weak self] in self?.requireWakeWord ?? false }
@@ -522,6 +523,7 @@ final class ChatViewModel: ObservableObject {
             currentRequestTask = Task {
                 if let instantResult = await freefall.tryInstantCommand(
                     capturedText,
+                    canAskModel: providerReady,
                     mode: mode,
                     privateAppBundleID: privateID,
                     onSpeak: { [weak self] line in
@@ -537,7 +539,7 @@ final class ChatViewModel: ObservableObject {
                 }
                 guard !Task.isCancelled else { return }
                 // Not an instant command — proceed to streaming screen engine or normal chat
-                if (requestsScreenPlan || mode == .guide), providerReady {
+                if (requestsScreenPlan || mode == .guide || freefall.needsModelToOpen), providerReady {
                     runFreefallStreamingRequest(text: capturedText)
                 } else {
                     submitUserMessage(text: capturedText, attachments: [], requestsScreenPlan: requestsScreenPlan)

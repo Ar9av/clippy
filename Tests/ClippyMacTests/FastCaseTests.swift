@@ -52,4 +52,38 @@ final class FastCaseTests: XCTestCase {
         for i in 0..<9 { notes = AppNote.adding("note \(i)", bundleID: "mail", appName: "Mail", to: notes) }
         XCTAssertEqual(notes.count, AppNote.maxPerApp)
     }
+
+    func testOnlyAPlainSearchBoxCountsAsOne() {
+        for name in ["Search", "search youtube", "Search…"] { XCTAssertTrue(AutomationSafety.isSearchBox(named: name), name) }
+        for name in ["", "Research", "Message", "Search people and send invite", "Email search", "Search submit order", "Search & Replace", "Search to add"] {
+            XCTAssertFalse(AutomationSafety.isSearchBox(named: name), name)
+        }
+    }
+
+    func testListedPositionsMatchTheScreenshot() {
+        let element = IndexedElement(id: 1, label: "Rattle", role: "Link", frame: CGRect(x: 1512, y: 100, width: 756, height: 100), enabled: true)
+        let table = IndexedElementTable(generation: 1, appName: "Chrome", pid: 1, elements: [element])
+        let block = table.promptBlock(frameSize: CGSize(width: 756, height: 491), displayFrame: CGRect(x: 1512, y: 0, width: 1512, height: 982))
+        XCTAssertTrue(block.contains("(189,75)"), block)
+    }
+
+    func testScreenshotsArePrivateAndExpire() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logger = ActionLogger(logsDirectory: dir)
+        let old = logger.screenshotsDirectory.appendingPathComponent(logger.saveScreenshot(Data([1])))
+        logger.flush()
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: old.path)[.posixPermissions] as? Int, 0o600)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -90_000)], ofItemAtPath: old.path)
+        let new = logger.saveScreenshot(Data([2]))
+        logger.flush()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: logger.screenshotsDirectory.path), [new])
+        logger.removeAllScreenshots()
+        logger.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logger.screenshotsDirectory.path))
+    }
+
+    func testTestsStayOutOfTheRealLog() {
+        XCTAssertFalse(ActionLogger.shared.logsDirectory.path.contains("Application Support"))
+    }
 }

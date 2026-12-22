@@ -180,15 +180,21 @@ final class FreefallEngine: ObservableObject {
         }
     }
 
+    /// The last instant command named something to open that isn't an app
+    /// or folder here, such as a website, so the model should work out what was meant.
+    private(set) var needsModelToOpen = false
+
     /// Tries the zero-LLM instant command fast path (~1–20ms).
     /// Returns a user-facing summary if matched and handled, or `nil` to fall
     /// through to the LLM.
     func tryInstantCommand(
         _ text: String,
+        canAskModel: Bool = false,
         mode: ExecutionMode,
         privateAppBundleID: String?,
         onSpeak: (String) -> Void
     ) async -> String? {
+        needsModelToOpen = false
         let targetApp = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)
         let activeApp = targetApp?.localizedName ?? ""
         let targetPID = targetApp?.processIdentifier ?? 0
@@ -296,6 +302,10 @@ final class FreefallEngine: ObservableObject {
                 let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
                 ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
                 liveSteps[idx].status = .failed
+                if canAskModel, case ScreenAwarenessError.appNotFound = error {
+                    needsModelToOpen = true
+                    return nil
+                }
                 activeActionMood = .alert
                 settleActionMoodAfter(2.0)
                 statusLine = error.localizedDescription
@@ -311,6 +321,25 @@ final class FreefallEngine: ObservableObject {
         statusLine = finalSummary
         onSpeak(finalSummary)
         return finalSummary
+    }
+
+    /// Records what the model was shown: always the sizes, and the picture
+    /// itself only if the user asked for that.
+    private func logModelRequest(
+        goal: String, mode: ExecutionMode, frame: ContinuousScreenStream.CapturedFrame?, scan: FastCommandExecutor.Scan
+    ) {
+        ActionLogger.shared.removeOldScreenshots()
+        var shown = "no screenshot"
+        if let frame {
+            shown = "screenshot \(Int(frame.pixelSize.width))x\(Int(frame.pixelSize.height))"
+            if UserDefaults.standard.bool(forKey: ActionLogger.savesScreenshotsKey) {
+                shown += " saved as \(ActionLogger.shared.saveScreenshot(frame.jpegData))"
+            }
+        }
+        ActionLogger.shared.log(
+            kind: "model_request", mode: mode, appName: scan.appName, summary: goal,
+            detail: "\(shown), \(scan.table.elements.count) controls"
+        )
     }
 
     private func scanControls(privateAppBundleID: String?) -> FastCommandExecutor.Scan {
@@ -346,7 +375,8 @@ final class FreefallEngine: ObservableObject {
         let scan = scanControls(privateAppBundleID: privateAppBundleID)
         let reply = StreamingCommandClient.stream(StreamingCommandRequest(
             userGoal: goal, mode: mode, appName: scan.appName, windowTitle: scan.windowTitle,
-            frameJPEG: frame.jpegData, frameSize: frame.pixelSize, elements: scan.table, memories: memories,
+            frameJPEG: frame.jpegData, frameSize: frame.pixelSize, displayFrame: frame.displayFrame,
+            elements: scan.table, memories: memories,
             appNotes: AppNote.promptBlock(appNotes, bundleID: NSRunningApplication(processIdentifier: scan.pid)?.bundleIdentifier),
             provider: provider, model: model, apiKey: apiKey, localBaseURL: localBaseURL
         ))
@@ -354,6 +384,7 @@ final class FreefallEngine: ObservableObject {
             goal: goal, mode: mode, privateAppBundleID: privateAppBundleID, provider: provider, model: model,
             frame: frame, scan: scan, reply: reply
         )
+        logModelRequest(goal: goal, mode: mode, frame: frame, scan: scan)
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(5)) // Older than that, the screen has moved on.
             if self?.headStartID == id { self?.cancelHeadStart() }
@@ -446,6 +477,7 @@ final class FreefallEngine: ObservableObject {
                 windowTitle: scan.windowTitle,
                 frameJPEG: frame?.jpegData,
                 frameSize: frameSize,
+                displayFrame: displayFrame,
                 elements: scan.table,
                 history: history,
                 memories: memories,
@@ -456,9 +488,13 @@ final class FreefallEngine: ObservableObject {
                 localBaseURL: localBaseURL
             )
 
+            // An early request was logged when it was sent.
+            if early == nil { logModelRequest(goal: goal, mode: mode, frame: frame, scan: scan) }
+
             var didActThisTurn = false
             var doneSummary: String?
             var rejectedThisTurn = false
+            var needsFreshLook = false // A click was skipped because the screen changed.
 
             for try await event in early?.reply ?? StreamingCommandClient.stream(request) {
                 try Task.checkCancellation()
@@ -507,6 +543,18 @@ final class FreefallEngine: ObservableObject {
                         for: cmd, table: scan.table, frameSize: frameSize, displayFrame: displayFrame
                     )
 
+                    // Before any question, so nobody approves a click that is
+                    // already known to be out of date.
+                    if case .click(let x, let y, _, _) = cmd,
+                       screenStream.isPixelStale(point: CGPoint(x: x, y: y), baseTimestamp: baseTimestamp) {
+                        liveSteps[stepIndex].status = .skipped
+                        history.append("Skipped stale click at (\(Int(x)), \(Int(y))) — screen moved")
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "stale_pixel")
+                        rejectedThisTurn = true
+                        needsFreshLook = true
+                        continue
+                    }
+
                     switch verdict {
                     case .deny(let reason):
                         liveSteps[stepIndex].status = .failed
@@ -517,6 +565,14 @@ final class FreefallEngine: ObservableObject {
                         continue
 
                     case .confirm(let reason):
+                        func spot() -> ClickTarget? {
+                            executor.clickTarget(
+                                for: cmd, mode: mode, pid: scan.table.pid, table: nil,
+                                frameSize: frameSize, displayFrame: displayFrame
+                            )
+                        }
+                        let asked = spot()
+                        let askedAt = Date().timeIntervalSinceReferenceDate
                         let approved = await requestConfirmation(
                             commandSummary: cmd.displaySummary,
                             reason: reason,
@@ -526,24 +582,28 @@ final class FreefallEngine: ObservableObject {
                         ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: reason)
                         guard approved else {
                             liveSteps[stepIndex].status = .skipped
-                            history.append("User declined \(cmd.displaySummary)")
+                            history.append("Not approved by the user: \(cmd.displaySummary)")
                             rejectedThisTurn = true
                             statusLine = "Cancelled \(cmd.displaySummary)."
+                            continue
+                        }
+                        // The approval was for what was there when it was asked.
+                        // A spot with no name can only be compared by its picture.
+                        var changed = spot() != asked
+                        if case .click(let x, let y, _, _) = cmd, asked?.isIdentified != true {
+                            changed = changed || screenStream.isPixelStale(point: CGPoint(x: x, y: y), baseTimestamp: askedAt)
+                        }
+                        guard !changed else {
+                            liveSteps[stepIndex].status = .skipped
+                            history.append("Skipped \(cmd.displaySummary): something else is there now")
+                            ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "target_changed")
+                            rejectedThisTurn = true
+                            needsFreshLook = true
                             continue
                         }
 
                     case .allow:
                         break
-                    }
-
-                    // Stale pixel check before clicking raw coordinates
-                    if case .click(let x, let y, _, _) = cmd,
-                       screenStream.isPixelStale(point: CGPoint(x: x, y: y), baseTimestamp: baseTimestamp) {
-                        liveSteps[stepIndex].status = .skipped
-                        history.append("Skipped stale click at (\(Int(x)), \(Int(y))) — screen moved")
-                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "stale_pixel")
-                        rejectedThisTurn = true
-                        continue
                     }
 
                     if mode.postsInput, cmd.isActingCommand {
@@ -606,7 +666,13 @@ final class FreefallEngine: ObservableObject {
                 return spokenLines.isEmpty ? doneSummary : (spokenLines + [doneSummary]).joined(separator: "\n")
             }
 
-            if !didActThisTurn || mode == .guide || mode == .dryRun {
+            if needsFreshLook {
+                statusLine = "The screen kept changing, so I didn't click."
+                if turn == maxTurns {
+                    onSpeak(statusLine ?? "")
+                    return statusLine ?? ""
+                }
+            } else if !didActThisTurn || mode == .guide || mode == .dryRun {
                 let summary = spokenLines.isEmpty
                     ? (statusLine ?? "Done.")
                     : spokenLines.joined(separator: "\n")

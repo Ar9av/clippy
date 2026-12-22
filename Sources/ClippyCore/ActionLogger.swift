@@ -61,6 +61,10 @@ public final class ActionLogger: @unchecked Sendable {
     public init(logsDirectory: URL? = nil) {
         if let logsDirectory {
             self.logsDirectory = logsDirectory
+        } else if NSClassFromString("XCTestCase") != nil {
+            // Tests must not write into the user's own log.
+            self.logsDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ClippyTestLogs-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
@@ -73,6 +77,55 @@ public final class ActionLogger: @unchecked Sendable {
     public func currentLogURL(for date: Date = Date()) -> URL {
         let day = dayFormatter.string(from: date)
         return logsDirectory.appendingPathComponent("actions-\(day).jsonl")
+    }
+
+    // MARK: - Screenshots (off unless the user turns them on)
+
+    public static let savesScreenshotsKey = "savesScreenshots"
+    static let screenshotLifetime: TimeInterval = 24 * 60 * 60
+
+    var screenshotsDirectory: URL { logsDirectory.appendingPathComponent("screenshots", isDirectory: true) }
+
+    /// Keeps a copy of what the model is about to see, readable only by this
+    /// user, and returns its name for the log. Old ones go at the same time.
+    public func saveScreenshot(_ jpeg: Data, at date: Date = Date()) -> String {
+        let name = isoFormatter.string(from: date).replacingOccurrences(of: ":", with: "-") + ".jpg"
+        queue.async { [self] in
+            deleteOldScreenshots(now: date)
+            let files = FileManager.default
+            try? files.createDirectory(
+                at: screenshotsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            files.createFile(
+                atPath: screenshotsDirectory.appendingPathComponent(name).path, contents: jpeg,
+                attributes: [.posixPermissions: 0o600]
+            )
+        }
+        return name
+    }
+
+    /// Also called at launch, so they go even if saving was turned off since.
+    public func removeOldScreenshots() {
+        queue.async { [self] in deleteOldScreenshots(now: Date()) }
+    }
+
+    public func removeAllScreenshots() {
+        queue.async { [self] in try? FileManager.default.removeItem(at: screenshotsDirectory) }
+    }
+
+    /// Waits for everything queued so far to reach the disk.
+    func flush() { queue.sync {} }
+
+    private func deleteOldScreenshots(now: Date) {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: screenshotsDirectory, includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for file in files where file.pathExtension == "jpg" {
+            let saved = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let saved, now.timeIntervalSince(saved) > Self.screenshotLifetime {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     /// Appends one JSONL record asynchronously (non-blocking for hot paths).

@@ -21,6 +21,15 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
 - **Start before you finish talking** (OpenAI only): a request is sent at your
   first pause and its reply held until you finish. It is dropped if your words
   changed, or if a fast decision model says the request wasn't complete.
+- “Open YouTube” no longer fails for not being an app: the model decides what a
+  name that isn't an app or folder means.
+- "Open X" first looks for X on screen. Items in view are listed first, closed
+  menus no longer crowd out the page, and listed positions now match the screenshot.
+- Return in a box named "Search" no longer asks first.
+- An approved click goes ahead unless that spot changed after Clippy asked. When a
+  click is skipped because the screen moved, Clippy looks again instead of giving up.
+- Logs say what the model was shown. Saving the screenshots themselves is optional
+  and off by default.
 - **Notes for one app** in Settings, sent to the model only while you use that app.
 - Clippy stops when two identical rounds changed nothing on screen, instead of
   trying again.

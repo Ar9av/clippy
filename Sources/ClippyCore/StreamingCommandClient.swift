@@ -19,6 +19,8 @@ public struct StreamingCommandRequest: Sendable {
     public let windowTitle: String
     public let frameJPEG: Data?
     public let frameSize: CGSize
+    /// The display the screenshot shows, in global top-left points.
+    public let displayFrame: CGRect
     public let elements: IndexedElementTable?
     public let history: [String]
     public let memories: [String]
@@ -35,6 +37,7 @@ public struct StreamingCommandRequest: Sendable {
         windowTitle: String,
         frameJPEG: Data?,
         frameSize: CGSize,
+        displayFrame: CGRect? = nil,
         elements: IndexedElementTable?,
         history: [String] = [],
         memories: [String] = [],
@@ -50,6 +53,7 @@ public struct StreamingCommandRequest: Sendable {
         self.windowTitle = windowTitle
         self.frameJPEG = frameJPEG
         self.frameSize = frameSize
+        self.displayFrame = displayFrame ?? CGRect(origin: .zero, size: frameSize)
         self.elements = elements
         self.history = history
         self.memories = memories
@@ -108,11 +112,13 @@ public enum StreamingCommandClient {
           scroll X Y DX DY                scroll at (X,Y) (negative DY scrolls down)
           type "text"                     type into currently focused field
           press KEY[+KEY]                 press key chord (e.g. cmd+t, control+tab, escape)
-          open "App or URL"               open app, folder, or https:// URL
+          open "App or URL"               open an app or folder by name, or a website by its https:// URL
           wait MS                         wait milliseconds (50..8000)
           say "short reply"               speak/show a short line to the user immediately
           done "short summary"            finish the task with a concise summary
           point #N "label" | point X Y "label" | circle X Y R | arrow X1 Y1 X2 Y2 | highlight X Y W H | clear
+
+        The goal is often transcribed speech, so a name may be misspelled. When it names something ("open X", "play X"), first look for X in the screenshot and the indexed controls: the user is usually talking about what they can see, such as a video, link, file or tab. Open that item itself. Text that only mentions X doesn't count: it must be an item that opens X. Search or open a site only when nothing on screen fits.
 
         Safety: NEVER send messages/emails, submit purchases/payments, delete files, or enter passwords.
         If the goal is complete, emit `done "..."`. If it's a pure question with no action needed, emit `say "..."` then `done "..."`.
@@ -136,7 +142,7 @@ public enum StreamingCommandClient {
         }
         if let table = request.elements, !table.elements.isEmpty {
             lines.append("Indexed controls (#N):")
-            lines.append(table.promptBlock)
+            lines.append(table.promptBlock(frameSize: request.frameSize, displayFrame: request.displayFrame))
         }
         return lines.joined(separator: "\n")
     }
