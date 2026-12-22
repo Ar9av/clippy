@@ -227,7 +227,8 @@ final class FreefallEngine: ObservableObject {
                 mode: mode,
                 appName: activeApp,
                 elements: nil,
-                clickTarget: clickTarget
+                clickTarget: clickTarget,
+                returnOnlySearches: await executor.returnOnlySearches(for: command, mode: mode, pid: targetPID)
             )
 
             switch verdict {
@@ -403,7 +404,8 @@ final class FreefallEngine: ObservableObject {
                         clickTarget: executor.clickTarget(
                             for: cmd, mode: mode, pid: scan.table.pid, table: didActThisTurn ? nil : scan.table,
                             frameSize: frameSize, displayFrame: displayFrame
-                        )
+                        ),
+                        returnOnlySearches: await executor.returnOnlySearches(for: cmd, mode: mode, pid: scan.table.pid)
                     )
 
                     let target = FastCommandExecutor.targetRect(

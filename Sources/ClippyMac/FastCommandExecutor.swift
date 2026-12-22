@@ -272,6 +272,33 @@ final class FastCommandExecutor {
         return target
     }
 
+    /// Whether Return would go to a search field or a browser's address bar,
+    /// where it only searches or navigates.
+    func returnOnlySearches(for command: FreefallCommand, mode: ExecutionMode, pid: Int32) async -> Bool {
+        guard case .press(let chord) = command, CommandSafetyGate.isSubmittingReturn(chord) else { return false }
+        // An earlier click in this turn may still be moving the focus.
+        try? await Task.sleep(for: .milliseconds(100))
+        var receiver = pid
+        if mode != .background, let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           front != ProcessInfo.processInfo.processIdentifier {
+            receiver = front // Real keys go to the active app.
+        }
+        guard receiver > 0 else { return false }
+        let app = AXUIElementCreateApplication(receiver)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused else { return false }
+        let field = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(field, 0.25)
+        if axString(of: field, attr: kAXRoleAttribute as CFString) == "AXSearchField"
+            || axString(of: field, attr: kAXSubroleAttribute as CFString) == "AXSearchField" { return true }
+        return AutomationSafety.isSafeAddressBarSubmit(
+            target: axLabel(of: field) ?? "",
+            text: axString(of: field, attr: kAXValueAttribute as CFString) ?? ""
+        )
+    }
+
     private nonisolated static func screenPoint(
         _ x: Double, _ y: Double, frameSize: CGSize, displayFrame: CGRect
     ) -> CGPoint {

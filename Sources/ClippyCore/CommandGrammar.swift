@@ -417,7 +417,8 @@ public enum CommandSafetyGate {
         mode: ExecutionMode,
         appName: String,
         elements: IndexedElementTable?,
-        clickTarget: ClickTarget? = nil
+        clickTarget: ClickTarget? = nil,
+        returnOnlySearches: Bool = false
     ) -> CommandGateVerdict {
         // Guide mode refuses every acting command unconditionally.
         if mode == .guide && command.isActingCommand {
@@ -449,6 +450,9 @@ public enum CommandSafetyGate {
             }
             if confirmChords.contains(normalized) {
                 return .confirm(reason: "Press \(chord) in \(appName.isEmpty ? "the current app" : appName)?")
+            }
+            if isSubmittingReturn(chord), !returnOnlySearches {
+                return .confirm(reason: "Press Return in \(appName.isEmpty ? "the current app" : appName)? It can send or submit.")
             }
             return .allow
 
@@ -517,6 +521,15 @@ public enum CommandSafetyGate {
             }
             return .allow
         }
+    }
+
+    /// Return on its own or with anything but Shift or Option, which only
+    /// start a new line.
+    public static func isSubmittingReturn(_ chord: String) -> Bool {
+        let parts = normalizeChord(chord).split(separator: "+")
+        guard parts.last == "return" || parts.last == "enter" else { return false }
+        let modifiers = parts.dropLast()
+        return modifiers.isEmpty || !modifiers.allSatisfy { $0 == "shift" || $0 == "option" }
     }
 
     private static func normalizeChord(_ raw: String) -> String {

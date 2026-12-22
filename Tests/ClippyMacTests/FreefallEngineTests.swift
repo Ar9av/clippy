@@ -181,6 +181,18 @@ final class FreefallEngineTests: XCTestCase {
         XCTAssertEqual(verdict(.drag(x1: 5, y1: 5, x2: 90, y2: 90), nil), "allow")
     }
 
+    func testReturnAsksUnlessItOnlySearches() {
+        func asks(_ chord: String, searching: Bool = false) -> Bool {
+            CommandSafetyGate.evaluate(
+                .press(chord: chord), mode: .drive, appName: "Slack", elements: nil, returnOnlySearches: searching
+            ) != .allow
+        }
+        for chord in ["return", "Enter", "control+return", "cmd+shift+enter"] { XCTAssertTrue(asks(chord), chord) }
+        for chord in ["shift+return", "alt+enter", "tab", "escape"] { XCTAssertFalse(asks(chord), chord) }
+        XCTAssertFalse(asks("return", searching: true))
+        XCTAssertTrue(asks("cmd+return", searching: true))
+    }
+
     // MARK: - SafetyKillSwitch & Takeover
 
     func testEscTwiceAndAssistivePointerTolerance() {
