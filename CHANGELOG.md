@@ -16,6 +16,8 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
 - Captions of what the always-on mic hears, word by word with Parakeet.
 - Confirmations and a **Stop** button appear beside the thing Clippy is about to
   act on, on whichever screen it is.
+- The always-on mic transcribes during the pause that ends a sentence instead of
+  after it, so commands start about 150 ms sooner with Parakeet.
 - A menu bar icon, and **⌥⇧Space** to ask Clippy something from any app.
 - Setup explains what leaves your Mac, asks what Clippy may do and offers a
   practice click. New installs start in Dry-run; existing ones are unchanged.

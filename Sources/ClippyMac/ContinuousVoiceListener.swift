@@ -74,6 +74,10 @@ final class ContinuousVoiceListener: ObservableObject {
     private var framesSinceCaption = 0
     private var captionTask: Task<Void, Never>?
     private var captionClearTask: Task<Void, Never>?
+    /// Transcription started during the pause that ends an utterance, so the
+    /// wait for that pause is not followed by another wait for the text.
+    private var earlyTranscript: Task<String?, Never>?
+    private static let earlyAfterFrames = 6 // 240 ms of quiet
 
     func attach(speech: SpeechService) {
         self.speechService = speech
@@ -228,10 +232,17 @@ final class ContinuousVoiceListener: ObservableObject {
                 framesSinceCaption = 0
                 show(caption: "Hearing you…")
             }
-            updateLiveCaption()
+            if vad.quietFrames == 0 {
+                earlyTranscript = nil // They went on talking.
+                updateLiveCaption()
+            } else if vad.quietFrames == Self.earlyAfterFrames {
+                startEarlyTranscript()
+            }
         case .utteranceComplete(let samples):
             isHearingSpeech = false
-            handleCompletedUtterance(samples, stopOnly: policy != .commands)
+            let early = vad.endedQuietly ? earlyTranscript : nil
+            earlyTranscript = nil
+            handleCompletedUtterance(samples, early: early, stopOnly: policy != .commands)
         }
     }
 
@@ -260,6 +271,17 @@ final class ContinuousVoiceListener: ObservableObject {
         speechService?.continueSpeaking()
     }
 
+    private func startEarlyTranscript() {
+        // Only the on-device models: a run that gets thrown away costs nothing.
+        guard let speech = speechService, speech.engine != .appleSpeech else { return }
+        let samples = vad.currentUtterance
+        let caption = captionTask
+        earlyTranscript = Task { @MainActor in
+            await caption?.value
+            return await speech.transcribeContinuousSamples(samples)
+        }
+    }
+
     private func updateLiveCaption() {
         framesSinceCaption += 1
         guard framesSinceCaption >= 12, captionTask == nil,
@@ -285,7 +307,7 @@ final class ContinuousVoiceListener: ObservableObject {
         }
     }
 
-    private func handleCompletedUtterance(_ samples: [Float], stopOnly: Bool) {
+    private func handleCompletedUtterance(_ samples: [Float], early: Task<String?, Never>?, stopOnly: Bool) {
         guard let speech = speechService else { return }
         isTranscribing = true
         if caption == "Hearing you…" { show(caption: "Transcribing…") }
@@ -296,7 +318,9 @@ final class ContinuousVoiceListener: ObservableObject {
                 self.resumeSpeechIfPaused()
             }
             await self.captionTask?.value
-            guard let transcript = await speech.transcribeContinuousSamples(samples), self.isListening else {
+            var text = await early?.value
+            if text == nil { text = await speech.transcribeContinuousSamples(samples) }
+            guard let transcript = text, self.isListening else {
                 self.show(caption: nil)
                 return
             }

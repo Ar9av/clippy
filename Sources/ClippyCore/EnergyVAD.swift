@@ -64,11 +64,19 @@ public final class EnergyVAD {
     /// What has been said so far in the open utterance, for live captions.
     public var currentUtterance: [Float] { utterance }
 
+    /// Frames of real quiet since the last sound in the open utterance.
+    /// Stricter than the speech threshold, so a softly spoken last word
+    /// counts as sound even though it is too quiet to count as speech.
+    public private(set) var quietFrames = 0
+    /// Whether the last completed utterance ended in that quiet.
+    public private(set) var endedQuietly = false
+
     public func reset() {
         inSpeech = false
         consecutiveSpeechFrames = 0
         silentFrames = 0
         steadyNoiseFrames = 0
+        quietFrames = 0
         peakDB = -96.0
         lastLowDB = -96.0
         preRoll.removeAll()
@@ -133,6 +141,7 @@ public final class EnergyVAD {
 
         // Currently inside an utterance
         utterance.append(contentsOf: frame)
+        quietFrames = db < max(-52.0, noiseFloorDB + 5.0) ? quietFrames + 1 : 0
         if db > peakDB {
             peakDB = db
         }
@@ -167,6 +176,7 @@ public final class EnergyVAD {
 
     private func finishUtterance() -> Event {
         let completed = utterance
+        endedQuietly = quietFrames > 0
         reset()
         return .utteranceComplete(completed)
     }

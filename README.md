@@ -73,7 +73,7 @@
 Requires macOS 14+, Xcode Command Line Tools, and Swift 5.10+:
 
 ```bash
-swift test                       # 390 unit tests
+swift test                       # 391 unit tests
 swift run clippy-eval --offline  # 12/12 safety eval suite
 ./scripts/build-dmg.sh           # builds build/Clippy-macOS-universal.dmg
 ```

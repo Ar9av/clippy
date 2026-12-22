@@ -29,6 +29,21 @@ final class InterruptionTests: XCTestCase {
         for _ in 0..<10 { XCTAssertFalse(detector.feed(-50)) }
     }
 
+    func testASoftLastWordIsNotQuiet() {
+        func frame(_ db: Double) -> [Float] { [Float](repeating: Float(pow(10, db / 20)), count: 640) }
+        let vad = EnergyVAD()
+        for _ in 0..<20 { _ = vad.feed(frame(-60)) }
+        for _ in 0..<10 { _ = vad.feed(frame(-20)) }
+        XCTAssertEqual(vad.quietFrames, 0)
+        for _ in 0..<6 { _ = vad.feed(frame(-60)) }
+        XCTAssertEqual(vad.quietFrames, 6)
+        _ = vad.feed(frame(-50)) // below the speech threshold, but not the room
+        XCTAssertEqual(vad.quietFrames, 0)
+        for _ in 0..<5 { _ = vad.feed(frame(-60)) }
+        guard case .utteranceComplete = vad.feed(frame(-60)) else { return XCTFail("still open") }
+        XCTAssertTrue(vad.endedQuietly)
+    }
+
     func testCachedFrameIsOnlyReusedForItsOwnScope() {
         func frame(_ scope: String?) -> ContinuousScreenStream.CapturedFrame {
             .init(jpegData: Data(), pixelSize: .zero, displayFrame: .zero, timestamp: 100, changedRect: nil, scope: scope)
