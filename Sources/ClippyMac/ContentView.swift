@@ -2221,6 +2221,8 @@ struct SettingsView: View {
                 .padding(8)
             }
 
+            AppNotesSection()
+
             GroupBox("Balloon menu") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("The options offered by the floating paperclip. Rename them, reorder them, or untick ones you never use. Each row keeps what it does — only the wording is yours.")

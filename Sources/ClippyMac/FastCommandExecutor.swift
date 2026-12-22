@@ -23,6 +23,8 @@ final class FastCommandExecutor {
         self.guideOverlay = guideOverlay
     }
 
+    typealias Scan = (table: IndexedElementTable, appName: String, windowTitle: String, pid: Int32)
+
     /// Captures a fast, prioritized `#1..#N` AX element table for the frontmost
     /// external app (or `privateAppBundleID` if set) and keeps live `AXUIElement`
     /// handles so `press #N` / `type #N` execute in Background mode without
@@ -30,7 +32,7 @@ final class FastCommandExecutor {
     func buildElementTable(
         generation: Int,
         privateAppBundleID: String? = nil
-    ) -> (table: IndexedElementTable, appName: String, windowTitle: String, pid: Int32) {
+    ) -> Scan {
         liveAXElements.removeAll()
 
         let targetApp = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)

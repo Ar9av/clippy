@@ -65,6 +65,8 @@ final class ContinuousVoiceListener: ObservableObject {
     var characterName: () -> String = { "Clippy" }
     var requireWakeWord: () -> Bool = { false }
     var onUtterance: ((String) -> Void)?
+    /// What was said up to a short pause, which may not be the end.
+    var onPause: ((String) -> Void)?
 
     private var bargeIn = BargeInDetector()
     private var recentFrames: [[Float]] = []
@@ -77,7 +79,7 @@ final class ContinuousVoiceListener: ObservableObject {
     /// Transcription started during the pause that ends an utterance, so the
     /// wait for that pause is not followed by another wait for the text.
     private var earlyTranscript: Task<String?, Never>?
-    private static let earlyAfterFrames = 6 // 240 ms of quiet
+    private static let earlyAfterFrames = 4 // 160 ms of quiet
 
     func attach(speech: SpeechService) {
         self.speechService = speech
@@ -233,7 +235,8 @@ final class ContinuousVoiceListener: ObservableObject {
                 show(caption: "Hearing you…")
             }
             if vad.quietFrames == 0 {
-                earlyTranscript = nil // They went on talking.
+                earlyTranscript?.cancel() // They went on talking.
+                earlyTranscript = nil
                 updateLiveCaption()
             } else if vad.quietFrames == Self.earlyAfterFrames {
                 startEarlyTranscript()
@@ -276,10 +279,19 @@ final class ContinuousVoiceListener: ObservableObject {
         guard let speech = speechService, speech.engine != .appleSpeech else { return }
         let samples = vad.currentUtterance
         let caption = captionTask
-        earlyTranscript = Task { @MainActor in
+        earlyTranscript = Task { @MainActor [weak self] in
             await caption?.value
-            return await speech.transcribeContinuousSamples(samples)
+            let text = await speech.transcribeContinuousSamples(samples)
+            if let text, !Task.isCancelled { self?.offerPause(text) }
+            return text
         }
+    }
+
+    private func offerPause(_ text: String) {
+        guard isHearingSpeech, inputPolicy() == .commands,
+              let command = WakeWordFilter.extract(text, characterName: characterName(), requireWakeWord: requireWakeWord())
+        else { return }
+        onPause?(command)
     }
 
     private func updateLiveCaption() {

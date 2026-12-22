@@ -28,6 +28,9 @@ final class ChatViewModel: ObservableObject {
     /// Published so Settings can show and delete them — memory the user
     /// can't see is memory they can't correct.
     @Published private(set) var memories: [MemoryFact] = MemoryStore.load()
+    @Published private(set) var appNotes: [AppNote] = ChatViewModel.loadAppNotes() {
+        didSet { try? JSONEncoder().encode(appNotes).write(to: SupportDirectory.url(for: "app-notes.json"), options: .atomic) }
+    }
     @Published var pendingScreenAction: PendingScreenAction?
     /// The most recently finished CLI session, waiting to be shown. Set by the
     /// inbox poll below; cleared when dismissed or resumed.
@@ -141,6 +144,13 @@ final class ChatViewModel: ObservableObject {
             }
         }
     }
+    /// Ask for the reply at a pause, before it is clear the user has finished,
+    /// unless OpenAI's decision model says the request isn't complete.
+    @Published var startsBeforeSpeechEnds: Bool = UserDefaults.standard.object(forKey: "startsBeforeSpeechEnds") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(startsBeforeSpeechEnds, forKey: "startsBeforeSpeechEnds") }
+    }
+    private var pauseID = 0
+
     /// Full bypass of every confirmation. Not saved: see `FreefallEngine`.
     @Published var skipsConfirmations = false {
         didSet {
@@ -295,8 +305,10 @@ final class ChatViewModel: ObservableObject {
         voiceListener.characterName = { [weak self] in self?.character.title ?? "Clippy" }
         voiceListener.requireWakeWord = { [weak self] in self?.requireWakeWord ?? false }
         voiceListener.onUtterance = { [weak self] utterance in
+            self?.pauseID += 1
             self?.send(utterance, fromAlwaysOnMic: true)
         }
+        voiceListener.onPause = { [weak self] in self?.considerHeadStart($0) }
         if continuousListeningEnabled, !showOnboarding {
             Task { [weak self] in await self?.voiceListener.start() }
         }
@@ -537,6 +549,40 @@ final class ChatViewModel: ObservableObject {
         submitUserMessage(text: text, attachments: attachments, requestsScreenPlan: requestsScreenPlan)
     }
 
+    /// At a pause, asks for the reply and for a verdict on the pause together:
+    /// waiting for the verdict first would use up the time there is to save.
+    func considerHeadStart(_ text: String) {
+        // Only for people already using OpenAI: a leftover key must not send
+        // speech there for someone who chose another provider.
+        guard startsBeforeSpeechEnds, provider == .openAI, useFastStreamingEngine,
+              !isLoading, !isRunningScreenPlan, !freefall.isRunning, pendingAttachments.isEmpty, pendingScreenPlan == nil,
+              text.split(separator: " ").count >= 3,
+              Self.requestsScreenPlan(text) || executionMode == .guide,
+              // Instant commands need no model, so there is nothing to start early.
+              InstantCommandMatcher.match(text, appName: "", pointer: .zero, frameSize: CGSize(width: 1000, height: 800)) == nil,
+              let key = KeychainStore.read(account: provider.rawValue), !key.isEmpty else { return }
+        pauseID += 1
+        let id = pauseID
+        Task {
+            await freefall.beginHeadStart(
+                goal: text, mode: executionMode, privateAppBundleID: privateAppBundleID, provider: provider,
+                model: model.isEmpty ? provider.defaultModel : model, apiKey: key, localBaseURL: localBaseURL,
+                memories: memories.map(\.text), appNotes: appNotes
+            )
+        }
+        Task {
+            let started = Date()
+            let answers = await DecisionClient.ask([.requestIsComplete, .isAddressedToAssistant], about: text, apiKey: key)
+            let likely = answers?.values.min() ?? 0
+            ActionLogger.shared.log(
+                kind: "decision", summary: "Request complete?", status: answers == nil ? "failed" : (likely >= 0.7 ? "yes" : "no"),
+                durationMs: Int(Date().timeIntervalSince(started) * 1000), detail: answers.map { "\($0)" }
+            )
+            // Once the words are final, a matching reply is right whatever the verdict.
+            if likely < 0.7, id == pauseID { freefall.cancelHeadStart() }
+        }
+    }
+
     /// Executes a screen task or Guide request using Freefall's continuous
     /// screen stream + line-by-line SSE command dispatch.
     private func runFreefallStreamingRequest(text: String) {
@@ -574,6 +620,7 @@ final class ChatViewModel: ObservableObject {
                     apiKey: apiKey,
                     localBaseURL: baseURL,
                     memories: memoryFacts,
+                    appNotes: appNotes,
                     onSpeak: { [weak self] line in
                         guard let self, self.speakReplies else { return }
                         self.speech.speak(line)
@@ -676,7 +723,7 @@ final class ChatViewModel: ObservableObject {
         startActivityClock(hasAttachments: !attachments.isEmpty)
 
         let history = messages
-        let conversationContext = Self.conversationContext(memories: memories)
+        let conversationContext = Self.conversationContext(memories: memories, notes: appNotes, privateAppBundleID: privateAppBundleID)
         let selectedProvider = provider
         let selectedModel = model
         let selectedLocalBaseURL = localBaseURL
@@ -1229,10 +1276,25 @@ final class ChatViewModel: ObservableObject {
 
     /// Everything Clippy knows that isn't in the transcript: durable facts
     /// about the user, then the ambient state of their desk.
-    private static func conversationContext(memories: [MemoryFact]) -> String {
-        [MemoryStore.promptBlock(memories), AmbientContext.promptBlock()]
+    private static func conversationContext(memories: [MemoryFact], notes: [AppNote], privateAppBundleID: String?) -> String {
+        let app = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)?.bundleIdentifier
+        return [MemoryStore.promptBlock(memories), AppNote.promptBlock(notes, bundleID: app), AmbientContext.promptBlock()]
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
+    }
+
+    private static func loadAppNotes() -> [AppNote] {
+        guard let data = try? Data(contentsOf: SupportDirectory.url(for: "app-notes.json")) else { return [] }
+        return (try? JSONDecoder().decode([AppNote].self, from: data)) ?? []
+    }
+
+    func addAppNote(_ text: String, for app: NSRunningApplication) {
+        guard let bundleID = app.bundleIdentifier else { return }
+        appNotes = AppNote.adding(text, bundleID: bundleID, appName: app.localizedName ?? bundleID, to: appNotes)
+    }
+
+    func removeAppNote(_ note: AppNote) {
+        appNotes.removeAll { $0.id == note.id }
     }
 
     func forget(_ fact: MemoryFact) {

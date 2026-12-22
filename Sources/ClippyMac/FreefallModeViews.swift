@@ -228,6 +228,11 @@ struct FreefallSettingsSection: View {
                 Text("Listens continuously using adaptive voice-activity detection, ignores \(viewModel.character.title)’s own spoken voice, and transcribes on-device. Tap Right ⌘ from any app to toggle listening on/off, or Esc twice to stop.")
                     .font(RetroPalette.font(10))
                     .foregroundStyle(RetroPalette.disabledText)
+                Toggle("Start before I finish talking (OpenAI only)", isOn: $viewModel.startsBeforeSpeechEnds)
+                    .disabled(viewModel.provider != .openAI)
+                Text("When you pause while asking for something on screen, your words so far and a screenshot go to OpenAI to get the reply ready. A fast decision model drops it if the request isn't complete. \(viewModel.character.title) does nothing until you finish and your words match.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
                 if let voiceErr = viewModel.voiceListener.lastError {
                     Text(voiceErr)
                         .font(RetroPalette.font(10))
@@ -399,5 +404,74 @@ struct FloatingMascotView: View {
         } else {
             StaticClippyView()
         }
+    }
+}
+
+/// Notes that reach the model only while their app is the one being used.
+struct AppNotesSection: View {
+    @EnvironmentObject private var viewModel: ChatViewModel
+    @State private var bundleID = ""
+    @State private var text = ""
+
+    private var apps: [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications
+            .filter {
+                $0.activationPolicy == .regular && $0.bundleIdentifier != nil
+                    && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            }
+            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+    }
+
+    private var isFull: Bool {
+        viewModel.appNotes.filter { $0.bundleID == bundleID }.count >= AppNote.maxPerApp
+    }
+
+    var body: some View {
+        GroupBox("Notes for one app") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("How you like things done in a particular app, such as “Sign emails with Best, Sam” in Mail. A note is sent to your AI provider only while you use that app, and never changes what \(viewModel.character.title) asks you about first.")
+                    .font(RetroPalette.font(11))
+                    .foregroundStyle(RetroPalette.text)
+
+                ForEach(viewModel.appNotes) { note in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(note.appName): \(note.text)")
+                            .font(RetroPalette.font(11))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button("Delete") { viewModel.removeAppNote(note) }
+                            .buttonStyle(RetroButtonStyle(minWidth: 54))
+                            .accessibilityLabel("Delete note for \(note.appName): \(note.text)")
+                    }
+                }
+
+                Picker("App", selection: $bundleID) {
+                    Text("Choose an open app…").tag("")
+                    ForEach(apps, id: \.processIdentifier) { app in
+                        Text(app.localizedName ?? "").tag(app.bundleIdentifier ?? "")
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("Note", text: $text)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(add)
+                    Button("Add", action: add)
+                        .buttonStyle(RetroButtonStyle(minWidth: 54))
+                        .disabled(bundleID.isEmpty || isFull || text.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if isFull {
+                    Text("That app already has \(AppNote.maxPerApp) notes. Delete one to add another.")
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(RetroPalette.disabledText)
+                }
+            }
+            .padding(8)
+        }
+    }
+
+    private func add() {
+        guard !isFull, let app = apps.first(where: { $0.bundleIdentifier == bundleID }) else { return }
+        viewModel.addAppNote(text, for: app)
+        text = ""
     }
 }

@@ -22,6 +22,7 @@ public struct StreamingCommandRequest: Sendable {
     public let elements: IndexedElementTable?
     public let history: [String]
     public let memories: [String]
+    public let appNotes: String
     public let provider: AIProvider
     public let model: String
     public let apiKey: String?
@@ -37,6 +38,7 @@ public struct StreamingCommandRequest: Sendable {
         elements: IndexedElementTable?,
         history: [String] = [],
         memories: [String] = [],
+        appNotes: String = "",
         provider: AIProvider,
         model: String,
         apiKey: String?,
@@ -51,6 +53,7 @@ public struct StreamingCommandRequest: Sendable {
         self.elements = elements
         self.history = history
         self.memories = memories
+        self.appNotes = appNotes
         self.provider = provider
         self.model = model
         self.apiKey = apiKey
@@ -126,6 +129,7 @@ public enum StreamingCommandClient {
         if !request.memories.isEmpty {
             lines.append("User context: " + request.memories.prefix(6).joined(separator: "; "))
         }
+        if !request.appNotes.isEmpty { lines.append(request.appNotes) }
         if !request.history.isEmpty {
             lines.append("Previous steps this task:")
             lines.append(contentsOf: request.history.suffix(8).map { "  - \($0)" })

@@ -313,6 +313,73 @@ final class FreefallEngine: ObservableObject {
         return finalSummary
     }
 
+    private func scanControls(privateAppBundleID: String?) -> FastCommandExecutor.Scan {
+        tableGeneration += 1
+        return executor.buildElementTable(generation: tableGeneration, privateAppBundleID: privateAppBundleID)
+    }
+
+    /// A first turn asked for while the user was still speaking. The reply
+    /// waits unread, so nothing in it can run until `takeHeadStart` finds
+    /// that the finished request is the one it answers.
+    private struct HeadStart {
+        let goal: String
+        let mode: ExecutionMode
+        let privateAppBundleID: String?
+        let provider: AIProvider
+        let model: String
+        let frame: ContinuousScreenStream.CapturedFrame
+        let scan: FastCommandExecutor.Scan
+        let reply: AsyncThrowingStream<StreamingCommandEvent, Error>
+    }
+    private var headStart: HeadStart?
+    private var headStartID = 0
+
+    func beginHeadStart(
+        goal: String, mode: ExecutionMode, privateAppBundleID: String?, provider: AIProvider, model: String,
+        apiKey: String?, localBaseURL: String, memories: [String], appNotes: [AppNote]
+    ) async {
+        headStartID += 1
+        let id = headStartID
+        headStart = nil // Dropping the unread reply cancels its request.
+        guard let frame = await screenStream.freshFrame(privateAppBundleID: privateAppBundleID),
+              id == headStartID, !isRunning else { return }
+        let scan = scanControls(privateAppBundleID: privateAppBundleID)
+        let reply = StreamingCommandClient.stream(StreamingCommandRequest(
+            userGoal: goal, mode: mode, appName: scan.appName, windowTitle: scan.windowTitle,
+            frameJPEG: frame.jpegData, frameSize: frame.pixelSize, elements: scan.table, memories: memories,
+            appNotes: AppNote.promptBlock(appNotes, bundleID: NSRunningApplication(processIdentifier: scan.pid)?.bundleIdentifier),
+            provider: provider, model: model, apiKey: apiKey, localBaseURL: localBaseURL
+        ))
+        headStart = HeadStart(
+            goal: goal, mode: mode, privateAppBundleID: privateAppBundleID, provider: provider, model: model,
+            frame: frame, scan: scan, reply: reply
+        )
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5)) // Older than that, the screen has moved on.
+            if self?.headStartID == id { self?.cancelHeadStart() }
+        }
+    }
+
+    func cancelHeadStart() {
+        headStartID += 1
+        headStart = nil
+    }
+
+    private func takeHeadStart(
+        goal: String, mode: ExecutionMode, privateAppBundleID: String?, provider: AIProvider, model: String
+    ) -> HeadStart? {
+        let ready = headStart
+        cancelHeadStart()
+        guard let ready, SpokenRequest.isSame(ready.goal, goal), ready.mode == mode,
+              ready.privateAppBundleID == privateAppBundleID, ready.provider == provider, ready.model == model,
+              // The numbered controls and the target must still be the ones it saw.
+              ready.scan.table.generation == tableGeneration,
+              ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)?.processIdentifier == ready.scan.pid
+        else { return nil }
+        ActionLogger.shared.log(kind: "head_start", mode: mode, summary: "Used the early reply")
+        return ready
+    }
+
     /// Runs a multi-turn Freefall streaming command task:
     /// captures frame from `ContinuousScreenStream` (0ms) + `#1..#N` AX table,
     /// streams commands line-by-line, checks `CommandSafetyGate`, and dispatches
@@ -326,6 +393,7 @@ final class FreefallEngine: ObservableObject {
         apiKey: String?,
         localBaseURL: String,
         memories: [String],
+        appNotes: [AppNote],
         onSpeak: @escaping (String) -> Void,
         onStatus: @escaping (String) -> Void
     ) async throws -> String {
@@ -341,12 +409,19 @@ final class FreefallEngine: ObservableObject {
         var history: [String] = []
         var spokenLines: [String] = []
         let maxTurns = 6
+        var repeats = RepeatGuard()
 
         for turn in 1...maxTurns {
             try Task.checkCancellation()
 
             onStatus(turn == 1 ? "Looking at your screen…" : "Checking what changed…")
-            let frame = await screenStream.freshFrame(privateAppBundleID: privateAppBundleID)
+            let early = turn == 1
+                ? takeHeadStart(goal: goal, mode: mode, privateAppBundleID: privateAppBundleID, provider: provider, model: model)
+                : nil
+            let frame: ContinuousScreenStream.CapturedFrame?
+            if let early { frame = early.frame } else {
+                frame = await screenStream.freshFrame(privateAppBundleID: privateAppBundleID)
+            }
             if let privateAppBundleID, frame == nil {
                 let msg = "Your Private-mode app (\(privateAppBundleID)) isn't running or has no visible window, so I didn't capture your screen."
                 statusLine = msg
@@ -357,11 +432,12 @@ final class FreefallEngine: ObservableObject {
             let frameSize = frame?.pixelSize ?? displayFrame.size
             let baseTimestamp = frame?.timestamp ?? Date().timeIntervalSinceReferenceDate
 
-            tableGeneration += 1
-            let scan = executor.buildElementTable(
-                generation: tableGeneration,
-                privateAppBundleID: privateAppBundleID
-            )
+            let scan = early?.scan ?? scanControls(privateAppBundleID: privateAppBundleID)
+
+            repeats.beginTurn(controls: Self.fingerprint(scan.table, title: scan.windowTitle), picture: frame?.jpegData.hashValue ?? 0)
+            if repeats.isStuck {
+                history.append("The last two rounds were identical and the screen did not change. Do something different, or say what is in the way and finish.")
+            }
 
             let request = StreamingCommandRequest(
                 userGoal: goal,
@@ -373,6 +449,7 @@ final class FreefallEngine: ObservableObject {
                 elements: scan.table,
                 history: history,
                 memories: memories,
+                appNotes: AppNote.promptBlock(appNotes, bundleID: NSRunningApplication(processIdentifier: scan.pid)?.bundleIdentifier),
                 provider: provider,
                 model: model,
                 apiKey: apiKey,
@@ -383,7 +460,7 @@ final class FreefallEngine: ObservableObject {
             var doneSummary: String?
             var rejectedThisTurn = false
 
-            for try await event in StreamingCommandClient.stream(request) {
+            for try await event in early?.reply ?? StreamingCommandClient.stream(request) {
                 try Task.checkCancellation()
 
                 switch event {
@@ -398,6 +475,16 @@ final class FreefallEngine: ObservableObject {
                         // Freefall post-reject guard: skip all remaining commands in this turn
                         liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .skipped))
                         continue
+                    }
+
+                    let repeatKey = Self.repeatKey(cmd, in: scan.table)
+                    if cmd.isActingCommand, repeats.completesThirdRepeat(repeatKey ?? "\(cmd)", onControl: repeatKey != nil) {
+                        liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .skipped))
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "repeating")
+                        let msg = "I tried the same thing twice and nothing on screen changed, so I stopped. Last step: \(cmd.displaySummary)."
+                        statusLine = msg
+                        onSpeak(msg)
+                        return msg
                     }
 
                     let stepIndex = liveSteps.count
@@ -533,6 +620,29 @@ final class FreefallEngine: ObservableObject {
         let fallback = spokenLines.last ?? "Finished the steps I could see. Let me know if you want me to keep going."
         statusLine = fallback
         return fallback
+    }
+
+    /// Controls are renumbered on every scan, so `#4` alone doesn't say what was pressed.
+    /// Nil for a command on no particular control.
+    private static func repeatKey(_ command: FreefallCommand, in table: IndexedElementTable) -> String? {
+        switch command {
+        case .pressElement(let index), .focusElement(let index), .typeElement(let index, _):
+            guard let element = table.element(index) else { return nil }
+            var text = ""
+            if case .typeElement(_, let typed) = command { text = typed }
+            return "\(element.role)|\(element.label)|\(element.frame)|\(text)"
+        default:
+            return nil
+        }
+    }
+
+    private static func fingerprint(_ table: IndexedElementTable, title: String) -> Int {
+        var hasher = Hasher()
+        hasher.combine(title)
+        for element in table.elements {
+            hasher.combine("\(element.role)|\(element.label)|\(element.value ?? "")|\(element.enabled)|\(element.focused)|\(element.frame)")
+        }
+        return hasher.finalize()
     }
 
     // MARK: - Confirmation Countdown (10s, Fail-Safe Cancel)

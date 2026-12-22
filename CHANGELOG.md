@@ -18,6 +18,12 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
   act on, on whichever screen it is.
 - The always-on mic transcribes during the pause that ends a sentence instead of
   after it, so commands start about 150 ms sooner with Parakeet.
+- **Start before you finish talking** (OpenAI only): a request is sent at your
+  first pause and its reply held until you finish. It is dropped if your words
+  changed, or if a fast decision model says the request wasn't complete.
+- **Notes for one app** in Settings, sent to the model only while you use that app.
+- Clippy stops when two identical rounds changed nothing on screen, instead of
+  trying again.
 - **Full bypass** in Settings and the menu bar: Clippy acts without asking. Off by
   default and after every restart. Password fields and destructive shell commands
   are still refused, and the always-on mic still asks.

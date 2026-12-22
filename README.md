@@ -45,6 +45,8 @@
 
 - **Zero-LLM instant commands (`< 1 ms`)**: `"scroll down"`, `"a little more"`, `"next tab"`, `"zoom in"`, `"open Safari"`, `"open github.com"`, `"click"`, `"type hello"`, `"press cmd+t"`, `"can you hear me?"` run locally with no model call and no API key.
 - **Command box (`⌥⇧Space`)**: Ask Clippy something from any app, or use the paperclip in the menu bar.
+- **Starts before you finish talking (OpenAI only)**: when you pause while asking for something on screen, the words so far and a screenshot go to OpenAI. The reply is held until your finished words match, and OpenAI's decision model drops it early if the request isn't complete. Turn it off in Settings.
+- **Notes for one app**: preferences sent to the model only while you use that app.
 - **Always-on mic (`Right ⌘`)**: Tap **Right Command** from any app (or click the floating Win98 LED mic badge) to toggle hands-free continuous listening powered by adaptive `EnergyVAD` + on-device **Parakeet v3** (Neural Engine), **Whisper**, or **Apple Speech**.
 - **Continuous screen stream + line-by-line SSE**: 4 FPS change-gated `ScreenCaptureKit` capture (`256×160` luma `FrameGate`), `#1..#N` AX control indexing, and streaming one-command-per-line execution — actions dispatch as tokens arrive, with zero "Run plan" interruptions.
 - **Four execution modes**:
@@ -73,7 +75,7 @@
 Requires macOS 14+, Xcode Command Line Tools, and Swift 5.10+:
 
 ```bash
-swift test                       # 394 unit tests
+swift test                       # 398 unit tests
 swift run clippy-eval --offline  # 12/12 safety eval suite
 ./scripts/build-dmg.sh           # builds build/Clippy-macOS-universal.dmg
 ```
