@@ -87,6 +87,7 @@ struct MenuBarMenu: View {
         Button("Stop Everything  Esc Esc") { viewModel.stopEverything() }
         Divider()
         Toggle("Always Listening", isOn: $viewModel.continuousListeningEnabled)
+        Toggle("Never Ask Before Acting", isOn: $viewModel.skipsConfirmations)
         Picker("Mode", selection: $viewModel.executionMode) {
             ForEach(ExecutionMode.allCases.filter { $0 != .drive || viewModel.allowDriveMode }) { mode in
                 Text(mode.title).tag(mode)

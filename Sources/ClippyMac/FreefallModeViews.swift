@@ -10,65 +10,83 @@ struct FreefallModeBar: View {
     @ObservedObject var voiceListener: ContinuousVoiceListener
 
     var body: some View {
-        HStack(spacing: 4) {
-            Text("Mode:")
-                .font(RetroPalette.font(10, bold: true))
-                .foregroundStyle(RetroPalette.text)
+        VStack(spacing: 4) {
+            HStack(spacing: 4) {
+                Text("Mode:")
+                    .font(RetroPalette.font(10, bold: true))
+                    .foregroundStyle(RetroPalette.text)
 
-            ForEach(ExecutionMode.allCases) { mode in
-                let isSelected = viewModel.executionMode == mode
-                let disabled = (mode == .drive && !viewModel.allowDriveMode)
+                ForEach(ExecutionMode.allCases) { mode in
+                    let isSelected = viewModel.executionMode == mode
+                    let disabled = (mode == .drive && !viewModel.allowDriveMode)
+                    Button {
+                        guard !disabled else { return }
+                        viewModel.executionMode = mode
+                    } label: {
+                        Text(mode.title)
+                            .font(RetroPalette.font(10, bold: isSelected))
+                            .foregroundStyle(
+                                disabled
+                                    ? RetroPalette.disabledText
+                                    : (isSelected ? RetroPalette.highlight : RetroPalette.text)
+                            )
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(isSelected ? RetroPalette.titleBar : RetroPalette.face)
+                            .retroBevel(isSelected ? .pressed : .thinRaised)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                    .help(disabled ? "Enable “Allow Drive mode” in Settings first." : mode.detail)
+                }
+
+                Spacer(minLength: 4)
+
+                // Always-on continuous microphone toggle (Win98 bevel button)
                 Button {
-                    guard !disabled else { return }
-                    viewModel.executionMode = mode
+                    viewModel.continuousListeningEnabled.toggle()
                 } label: {
-                    Text(mode.title)
-                        .font(RetroPalette.font(10, bold: isSelected))
-                        .foregroundStyle(
-                            disabled
-                                ? RetroPalette.disabledText
-                                : (isSelected ? RetroPalette.highlight : RetroPalette.text)
-                        )
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(isSelected ? RetroPalette.titleBar : RetroPalette.face)
-                        .retroBevel(isSelected ? .pressed : .thinRaised)
+                    let active = voiceListener.isListening
+                    let hearing = voiceListener.isHearingSpeech
+                    HStack(spacing: 3) {
+                        Text(active ? (hearing ? "● Hearing" : "● Mic On") : "Mic Off")
+                            .font(RetroPalette.font(10, bold: active))
+                            .foregroundStyle(active ? RetroPalette.highlight : RetroPalette.text)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        active
+                            ? (hearing ? Color(red: 0.7, green: 0.0, blue: 0.0) : Color(red: 0.0, green: 0.45, blue: 0.0))
+                            : RetroPalette.face
+                    )
+                    .retroBevel(active ? .pressed : .thinRaised)
                 }
                 .buttonStyle(.plain)
-                .disabled(disabled)
-                .help(disabled ? "Enable “Allow Drive mode” in Settings first." : mode.detail)
-            }
+                .help("Toggle continuous hands-free microphone listening (tap Right ⌘ from any app, or Esc ×2 to stop).")
 
-            Spacer(minLength: 4)
-
-            // Always-on continuous microphone toggle (Win98 bevel button)
-            Button {
-                viewModel.continuousListeningEnabled.toggle()
-            } label: {
-                let active = voiceListener.isListening
-                let hearing = voiceListener.isHearingSpeech
-                HStack(spacing: 3) {
-                    Text(active ? (hearing ? "● Hearing" : "● Mic On") : "Mic Off")
-                        .font(RetroPalette.font(10, bold: active))
-                        .foregroundStyle(active ? RetroPalette.highlight : RetroPalette.text)
+                if freefall.isStreamingScreen {
+                    Text("● Live")
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(Color(red: 0.0, green: 0.45, blue: 0.0))
+                        .help("Continuous change-gated ScreenCaptureKit stream is active.")
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    active
-                        ? (hearing ? Color(red: 0.7, green: 0.0, blue: 0.0) : Color(red: 0.0, green: 0.45, blue: 0.0))
-                        : RetroPalette.face
-                )
-                .retroBevel(active ? .pressed : .thinRaised)
             }
-            .buttonStyle(.plain)
-            .help("Toggle continuous hands-free microphone listening (tap Right ⌘ from any app, or Esc ×2 to stop).")
 
-            if freefall.isStreamingScreen {
-                Text("● Live")
-                    .font(RetroPalette.font(10))
-                    .foregroundStyle(Color(red: 0.0, green: 0.45, blue: 0.0))
-                    .help("Continuous change-gated ScreenCaptureKit stream is active.")
+            if viewModel.skipsConfirmations {
+                Button { viewModel.skipsConfirmations = false } label: {
+                    Text("⚠ Full bypass on: not asking. Click to ask again.")
+                        .font(RetroPalette.font(10, bold: true))
+                        .foregroundStyle(RetroPalette.highlight)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                        .background(Color(red: 0.7, green: 0.0, blue: 0.0))
+                        .retroBevel(.thinRaised)
+                }
+                .buttonStyle(.plain)
+                .help("Clippy acts without asking, even before Send or Delete. Click to make it ask again.")
             }
         }
         .padding(.horizontal, 6)
@@ -242,6 +260,11 @@ struct FreefallSettingsSection: View {
                     .font(RetroPalette.font(10))
                     .foregroundStyle(RetroPalette.disabledText)
 
+                Toggle("Full bypass: never ask before acting", isOn: $viewModel.skipsConfirmations)
+                Text("When on, Clippy won't ask before Send, Delete, Return, closing things, or clicks it can't identify, so a misheard command or misleading text on screen could send or delete something. Password fields and destructive shell commands are still refused, and the always-on mic still asks. Turns off when Clippy quits.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(viewModel.skipsConfirmations ? RetroPalette.errorText : RetroPalette.disabledText)
+
                 Divider()
 
                 Text("Pointer Takeover Tolerance")
@@ -316,6 +339,12 @@ struct FloatingMicBadge: View {
             viewModel.continuousListeningEnabled.toggle()
         } label: {
             HStack(spacing: 5) {
+                if viewModel.skipsConfirmations {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color(red: 0.8, green: 0.0, blue: 0.0))
+                        .accessibilityLabel("Clippy is not asking before it acts")
+                }
                 Circle()
                     .fill(
                         hearing

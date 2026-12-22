@@ -36,6 +36,14 @@ final class FreefallEngine: ObservableObject {
     /// Automatically settles back to `nil` (default idle) once done.
     @Published var activeActionMood: ClippyMood?
 
+    /// Full bypass: act without asking, even before Send or Delete. Refusals
+    /// (passwords, destructive shell commands) still apply. Deliberately not
+    /// saved, so it is off again after a restart.
+    var skipsConfirmations = false
+    /// The always-on mic also hears other people, so its requests still ask.
+    var startedByAlwaysOnMic = false
+    private var isBypassing: Bool { skipsConfirmations && !startedByAlwaysOnMic }
+
     let screenStream = ContinuousScreenStream()
     let safetyMonitor = GlobalSafetyMonitor()
     let guideOverlay = GuideOverlayController()
@@ -246,7 +254,7 @@ final class FreefallEngine: ObservableObject {
                         for: command, table: instantTable, frameSize: displayFrame.size, displayFrame: displayFrame
                     )
                 )
-                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
+                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: reason)
                 guard approved else {
                     liveSteps[idx].status = .skipped
                     if Task.isCancelled { return "Stopped." }
@@ -428,7 +436,7 @@ final class FreefallEngine: ObservableObject {
                             target: target
                         )
                         try Task.checkCancellation()
-                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
+                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: reason)
                         guard approved else {
                             liveSteps[stepIndex].status = .skipped
                             history.append("User declined \(cmd.displaySummary)")
@@ -529,7 +537,8 @@ final class FreefallEngine: ObservableObject {
 
     // MARK: - Confirmation Countdown (10s, Fail-Safe Cancel)
 
-    private func requestConfirmation(commandSummary: String, reason: String, target: CGRect?) async -> Bool {
+    func requestConfirmation(commandSummary: String, reason: String, target: CGRect?) async -> Bool {
+        if isBypassing { return true }
         resolveConfirmation(approved: false)
         pendingConfirmation = PendingCommandConfirmation(
             commandSummary: commandSummary,

@@ -141,6 +141,13 @@ final class ChatViewModel: ObservableObject {
             }
         }
     }
+    /// Full bypass of every confirmation. Not saved: see `FreefallEngine`.
+    @Published var skipsConfirmations = false {
+        didSet {
+            freefall.skipsConfirmations = skipsConfirmations
+            ActionLogger.shared.log(kind: "bypass", summary: "Skip confirmations", status: skipsConfirmations ? "on" : "off")
+        }
+    }
     /// Sensitivity for detecting user mouse takeover in Drive / Dry-run modes.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
@@ -288,7 +295,7 @@ final class ChatViewModel: ObservableObject {
         voiceListener.characterName = { [weak self] in self?.character.title ?? "Clippy" }
         voiceListener.requireWakeWord = { [weak self] in self?.requireWakeWord ?? false }
         voiceListener.onUtterance = { [weak self] utterance in
-            self?.send(utterance)
+            self?.send(utterance, fromAlwaysOnMic: true)
         }
         if continuousListeningEnabled, !showOnboarding {
             Task { [weak self] in await self?.voiceListener.start() }
@@ -423,7 +430,7 @@ final class ChatViewModel: ObservableObject {
         Array(messages.suffix(40))
     }
 
-    func send(_ suggestedText: String? = nil) {
+    func send(_ suggestedText: String? = nil, fromAlwaysOnMic: Bool = false) {
         PointingChoreographer.shared.cancel()
         var text = (suggestedText ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -458,6 +465,7 @@ final class ChatViewModel: ObservableObject {
         // neither cancelRequest() nor cancelPendingScreenPlan() can stop it.
         guard (!text.isEmpty || !pendingAttachments.isEmpty),
               !isLoading, !isRunningScreenPlan, !freefall.isRunning else { return }
+        freefall.startedByAlwaysOnMic = fromAlwaysOnMic
         if let plan = pendingScreenPlan {
             let isStale = Date().timeIntervalSince(plan.createdAt) > Self.pendingPlanConfirmationWindow
             if Self.isAffirmativeConfirmation(text), !plan.hasExecuted, !isStale {

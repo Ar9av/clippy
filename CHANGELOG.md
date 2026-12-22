@@ -18,6 +18,9 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
   act on, on whichever screen it is.
 - The always-on mic transcribes during the pause that ends a sentence instead of
   after it, so commands start about 150 ms sooner with Parakeet.
+- **Full bypass** in Settings and the menu bar: Clippy acts without asking. Off by
+  default and after every restart. Password fields and destructive shell commands
+  are still refused, and the always-on mic still asks.
 - Clippy asks before pressing Return, which sends in many chat apps. Search
   fields and browser address bars are exempt, as are ⇧Return and ⌥Return.
 - Clicks by screen position now follow the same rules as named buttons: Clippy

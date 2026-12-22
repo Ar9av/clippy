@@ -1,4 +1,5 @@
 import ClippyCore
+@testable import ClippyMac
 import CoreGraphics
 import XCTest
 
@@ -191,6 +192,26 @@ final class FreefallEngineTests: XCTestCase {
         for chord in ["shift+return", "alt+enter", "tab", "escape"] { XCTAssertFalse(asks(chord), chord) }
         XCTAssertFalse(asks("return", searching: true))
         XCTAssertTrue(asks("cmd+return", searching: true))
+    }
+
+    @MainActor
+    func testBypassSkipsQuestionsButNotForTheAlwaysOnMic() async {
+        let engine = FreefallEngine()
+        /// Whether Send goes ahead when nobody approves it.
+        func goesAhead() async -> Bool {
+            let answer = Task { await engine.requestConfirmation(commandSummary: "Send", reason: "Send?", target: nil) }
+            for _ in 0..<100 where engine.pendingConfirmation == nil { await Task.yield() }
+            engine.denyConfirmation()
+            return await answer.value
+        }
+        let byDefault = await goesAhead()
+        XCTAssertFalse(byDefault)
+        engine.skipsConfirmations = true
+        let bypassed = await goesAhead()
+        XCTAssertTrue(bypassed)
+        engine.startedByAlwaysOnMic = true
+        let fromMic = await goesAhead()
+        XCTAssertFalse(fromMic)
     }
 
     // MARK: - SafetyKillSwitch & Takeover

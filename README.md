@@ -58,7 +58,7 @@
 ## Safety & Guardrails
 
 - **Esc twice** within 1 second stops everything from any app, as does saying "stop" with the mic on; touching the mouse or keyboard pauses Drive/Dry-run immediately.
-- **Fail-closed Prismor policy** ([`Resources/prismor-policy.yaml`](Resources/prismor-policy.yaml)): Refuses or confirms before irreversible actions — Send, Submit, Buy, Pay, Delete, Quit/Close, and every password/secure field.
+- **Fail-closed Prismor policy** ([`Resources/prismor-policy.yaml`](Resources/prismor-policy.yaml)): Refuses or confirms before irreversible actions — Send, Submit, Buy, Pay, Delete, Quit/Close, and every password/secure field. An optional full bypass (off by default, reset on quit) skips the confirmations, but not the refusals or the always-on mic's confirmations.
 - **Private App Mode**: Restrict capture and automation to a single app in Settings — fails closed if that app isn't running, and always masks focused password fields.
 
 ## Install
@@ -73,7 +73,7 @@
 Requires macOS 14+, Xcode Command Line Tools, and Swift 5.10+:
 
 ```bash
-swift test                       # 393 unit tests
+swift test                       # 394 unit tests
 swift run clippy-eval --offline  # 12/12 safety eval suite
 ./scripts/build-dmg.sh           # builds build/Clippy-macOS-universal.dmg
 ```
