@@ -29,6 +29,29 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
         }
     }
 
+    /// Locale identifier of the spoken language; empty is automatic.
+    @Published var language = UserDefaults.standard.string(forKey: SpeechLanguage.defaultsKey) ?? "" {
+        didSet {
+            guard oldValue != language else { return }
+            UserDefaults.standard.set(language, forKey: SpeechLanguage.defaultsKey)
+            if loadedWhisperVariant != whisperVariant { readyEngines.remove(.whisper) }
+        }
+    }
+
+    /// Unique ID of the chosen microphone; empty is the system default.
+    @Published var microphoneUID = UserDefaults.standard.string(forKey: MicrophoneInput.defaultsKey) ?? "" {
+        didSet { UserDefaults.standard.set(microphoneUID, forKey: MicrophoneInput.defaultsKey) }
+    }
+
+    /// Voice identifier for spoken replies; empty is the system voice.
+    @Published var voiceIdentifier = UserDefaults.standard.string(forKey: "spokenVoice") ?? "" {
+        didSet { UserDefaults.standard.set(voiceIdentifier, forKey: "spokenVoice") }
+    }
+
+    @Published var spokenRate = SpokenRate(rawValue: UserDefaults.standard.string(forKey: "spokenRate") ?? "") ?? .normal {
+        didSet { UserDefaults.standard.set(spokenRate.rawValue, forKey: "spokenRate") }
+    }
+
     @Published private(set) var isPreparingModel = false
     @Published private(set) var modelDownloadProgress: Double = 0
     /// Engines whose models are loaded and ready to transcribe.
@@ -39,9 +62,9 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
     /// Read once to migrate existing installs onto `engine`.
     private static let legacyWhisperDefaultsKey = "useLocalWhisperDictation"
 
-    /// base.en balances accuracy against the size of the one-time download and
-    /// load time on CPU/ANE; this is not user-configurable today.
-    private static let whisperModelVariant = "base.en"
+    /// The base size balances accuracy against the one-time download and load
+    /// time on CPU/ANE. The language decides between its two variants.
+    private var whisperVariant: String { SpeechLanguage.whisperVariant(language) }
 
     /// Below this, whatever the VAD kept is a click or a breath rather than a
     /// word, and transcribing it only invites a hallucinated token.
@@ -60,6 +83,7 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
     private var levelPollTask: Task<Void, Never>?
 
     private var whisperKit: WhisperKit?
+    private var loadedWhisperVariant: String?
     private var parakeet: AsrManager?
     private var vad: VadManager?
 
@@ -79,7 +103,9 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
     func speak(_ text: String) {
         synthesizer.stopSpeaking(at: .immediate)
         let utterance = AVSpeechUtterance(string: text)
-        utterance.rate = 0.49
+        utterance.rate = spokenRate.value
+        // Nil when none is chosen or it was uninstalled: the system voice.
+        utterance.voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier)
         utterance.pitchMultiplier = 1.04
         synthesizer.speak(utterance)
     }
@@ -242,7 +268,7 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
         transcript = ""
         authorizationError = nil
 
-        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+        guard let recognizer = SFSpeechRecognizer(locale: SpeechLanguage.locale(language)), recognizer.isAvailable else {
             authorizationError = "Speech recognition is unavailable right now."
             return
         }
@@ -252,6 +278,7 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
         // that stale format after switching to AirPods etc. throws.
         audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
+        MicrophoneInput.apply(to: inputNode)
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             authorizationError = DictationRecorderError.noInputDevice.localizedDescription
@@ -397,7 +424,7 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
             audioArray: samples,
             decodeOptions: DecodingOptions(
                 task: .transcribe,
-                language: "en",
+                language: SpeechLanguage.whisperCode(language),
                 usePrefillPrompt: true,
                 skipSpecialTokens: true,
                 wordTimestamps: false
@@ -460,7 +487,7 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
     }
 
     private func transcribeWithAppleSpeech(_ samples: [Float]) async -> String? {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale.current), recognizer.isAvailable else {
+        guard let recognizer = SFSpeechRecognizer(locale: SpeechLanguage.locale(language)), recognizer.isAvailable else {
             return nil
         }
         guard let format = AVAudioFormat(
@@ -517,18 +544,21 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
 
     private func ensureWhisperLoaded() async throws -> WhisperKit {
         await waitForInFlightModelLoad()
-        if let whisperKit { return whisperKit }
+        let variant = whisperVariant
+        if let whisperKit, loadedWhisperVariant == variant { return whisperKit }
 
         isPreparingModel = true
         modelDownloadProgress = 0
         defer { isPreparingModel = false }
 
-        let modelFolder = try await WhisperKit.download(variant: Self.whisperModelVariant) { [weak self] progress in
+        let modelFolder = try await WhisperKit.download(variant: variant) { [weak self] progress in
             Task { @MainActor in self?.modelDownloadProgress = progress.fractionCompleted }
         }
         let kit = try await WhisperKit(WhisperKitConfig(modelFolder: modelFolder.path, download: false))
         whisperKit = kit
-        readyEngines.insert(.whisper)
+        loadedWhisperVariant = variant
+        // The language may have changed while this one was downloading.
+        if variant == whisperVariant { readyEngines.insert(.whisper) }
         return kit
     }
 

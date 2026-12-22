@@ -187,6 +187,18 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Opt-in: asks GitHub once a day whether a newer release exists.
+    @Published var checksForUpdatesDaily = UserDefaults.standard.bool(forKey: "checksForUpdatesDaily") {
+        didSet {
+            UserDefaults.standard.set(checksForUpdatesDaily, forKey: "checksForUpdatesDaily")
+            scheduleUpdateChecks()
+        }
+    }
+    /// A newer release than this one, once a check has found it.
+    @Published var availableUpdate: String?
+    @Published private(set) var updateStatus: String?
+    private var updateTask: Task<Void, Never>?
+
     let freefall = FreefallEngine()
     let voiceListener = ContinuousVoiceListener()
     let speech = SpeechService()
@@ -280,6 +292,7 @@ final class ChatViewModel: ObservableObject {
         if useFastStreamingEngine {
             freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
         }
+        scheduleUpdateChecks()
         refreshSessions()
         Task.detached(priority: .background) { CacheJanitor.clean() }
         loadMessages()
@@ -292,6 +305,43 @@ final class ChatViewModel: ObservableObject {
                     content: "Hi! I’m \(character.title), now with a useful amount of intelligence. What can I help you with?"
                 )
             ]
+        }
+    }
+
+    private func scheduleUpdateChecks() {
+        updateTask?.cancel()
+        guard checksForUpdatesDaily else { return }
+        updateTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let last = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+                if Date().timeIntervalSince(last) >= 86_400 { await self?.checkForUpdates() }
+                try? await Task.sleep(for: .seconds(3600))
+            }
+        }
+    }
+
+    func checkForUpdates() async {
+        updateStatus = "Checking…"
+        do {
+            let latest = try await UpdateCheck.latestVersion()
+            UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+            let isNewer = UpdateCheck.isNewer(latest, than: UpdateCheck.currentVersion)
+            availableUpdate = isNewer ? latest : nil
+            updateStatus = isNewer ? "Clippy \(latest) is available." : "You have the latest version."
+        } catch {
+            updateStatus = "Couldn't check for updates: \(error.localizedDescription)"
+        }
+    }
+
+    /// Types an answer into the field the user was last in. `insert` refuses
+    /// password fields and never presses Send.
+    func insertAnswer(_ text: String) {
+        Task {
+            do {
+                _ = try await ScreenTypingService.shared.insert(text)
+            } catch {
+                errorMessage = "Couldn't type that in (\(error.localizedDescription)). Use Copy instead."
+            }
         }
     }
 

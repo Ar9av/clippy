@@ -5,6 +5,19 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
 
 ## [Unreleased]
 
+### Added
+
+- Settings for the microphone, the language you speak, and the voice and speed
+  of spoken replies. Whisper is no longer English only: picking another
+  language downloads its multilingual model.
+- **Insert** on the latest reply types it into the field you were last in.
+- Open at login, a manual or daily update check (off by default), and
+  **Copy a report** for bug reports.
+
+### Fixed
+
+- The **Copy** button on replies is back; a redesign had disconnected it.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

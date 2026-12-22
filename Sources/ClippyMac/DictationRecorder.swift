@@ -76,6 +76,7 @@ final class DictationRecorder {
         // input device changes (AirPods connecting, a USB mic unplugged).
         engine = AVAudioEngine()
         let input = engine.inputNode
+        MicrophoneInput.apply(to: input)
         let inputFormat = input.outputFormat(forBus: 0)
         // A zero sample rate means no usable input device — starting the
         // engine in that state throws an opaque CoreAudio error, so bail with

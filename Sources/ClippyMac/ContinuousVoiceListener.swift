@@ -76,6 +76,7 @@ final class ContinuousVoiceListener: ObservableObject {
 
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
+        MicrophoneInput.apply(to: inputNode)
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             lastError = "No active microphone input device found."

@@ -10,7 +10,7 @@ enum DictationEngine: String, CaseIterable, Identifiable {
     /// `SFSpeechRecognizer` — streaming, English-ish, no download, but the
     /// audio may leave the machine depending on the user's dictation settings.
     case appleSpeech
-    /// WhisperKit `base.en` — on-device, English only.
+    /// WhisperKit `base.en`, or multilingual `base` for other languages — on-device.
     case whisper
     /// Parakeet v3 via FluidAudio — on-device, multilingual with automatic
     /// language detection, and markedly faster than Whisper on the Neural
@@ -22,7 +22,7 @@ enum DictationEngine: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .appleSpeech: "Apple dictation"
-        case .whisper: "Whisper (local, English)"
+        case .whisper: "Whisper (local)"
         case .parakeet: "Parakeet v3 (local, multilingual)"
         }
     }
@@ -32,7 +32,7 @@ enum DictationEngine: String, CaseIterable, Identifiable {
         case .appleSpeech:
             "Built in, nothing to download, and text appears as you speak."
         case .whisper:
-            "Runs on your Mac. One-time ~150 MB download. English only."
+            "Runs on your Mac. English unless you pick another language in Settings. One-time ~150 MB download, and another for languages other than English."
         case .parakeet:
             "Runs on your Mac, detects the language itself, and is the fastest of the three. One-time ~600 MB download."
         }

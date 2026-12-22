@@ -524,6 +524,12 @@ struct ContentView: View {
                         viewModel.dismissSessionHandoff()
                     }
                 }
+                if let update = viewModel.availableUpdate {
+                    ClassicOptionButton("Get Clippy \(update)") {
+                        NSWorkspace.shared.open(UpdateCheck.releasesPage)
+                        viewModel.availableUpdate = nil
+                    }
+                }
                 ForEach(viewModel.visibleBalloonActions) { action in
                     balloonRow(action)
                 }
@@ -1039,7 +1045,11 @@ struct ContentView: View {
                             message: message,
                             assistantTitle: viewModel.character.title,
                             showsPortrait: index == 0
-                                || viewModel.visibleMessages[index - 1].role != message.role
+                                || viewModel.visibleMessages[index - 1].role != message.role,
+                            // Not on the greeting, nor on a reply still arriving.
+                            showsActions: index > 0
+                                && index == viewModel.visibleMessages.count - 1
+                                && !viewModel.isLoading
                         )
                         .id(message.id)
                     }
@@ -1583,6 +1593,7 @@ private struct MessageBubble: View {
     /// messages from the same side, rather than a column of identical
     /// paperclips down the transcript.
     var showsPortrait = true
+    var showsActions = false
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1636,6 +1647,10 @@ private struct MessageBubble: View {
                     .foregroundStyle(RetroPalette.text)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+
+                    if showsActions, message.role == .assistant {
+                        AnswerActions(content: message.content)
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -1655,6 +1670,7 @@ private struct MessageBubble: View {
 }
 
 private struct AnswerActions: View {
+    @EnvironmentObject private var viewModel: ChatViewModel
     let content: String
 
     var body: some View {
@@ -1665,6 +1681,12 @@ private struct AnswerActions: View {
             } label: {
                 buttonLabel("doc.on.doc", "Copy")
             }
+            Button {
+                viewModel.insertAnswer(content)
+            } label: {
+                buttonLabel("text.insert", "Insert")
+            }
+            .help("Types this into the field you were last in. Never presses Send.")
             if let url = Self.firstLink(in: content) {
                 Button {
                     NSWorkspace.shared.open(url)
@@ -2003,6 +2025,9 @@ struct SettingsView: View {
     @State private var shortcutCaptureMonitor: Any?
     @State private var modifierCaptureTask: Task<Void, Never>?
     @State private var selectedSettingsTab: SettingsTab = .appearance
+    @State private var opensAtLogin = LoginItem.isEnabled
+    @State private var loginItemNote: String?
+    @State private var reportCopied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2115,6 +2140,7 @@ struct SettingsView: View {
                             .autocorrectionDisabled()
                     }
                     Toggle("Read replies aloud", isOn: $viewModel.speakReplies)
+                    spokenReplySettings
                     Toggle("Keep \(viewModel.character.title) above other windows", isOn: $viewModel.alwaysOnTop)
                     Toggle("Animate \(viewModel.character.title)", isOn: $viewModel.animateClippy)
                     Text("Off keeps the paperclip still and reduces visual motion.")
@@ -2362,6 +2388,7 @@ struct SettingsView: View {
                     Text(speech.engine.detail)
                         .font(RetroPalette.font(10))
                         .foregroundStyle(RetroPalette.disabledText)
+                    speechInputSettings
                     Text("The local engines record the whole time you hold the keys and transcribe once you let go, so nothing gets clipped. Silence is dropped before the model ever sees it.")
                         .font(RetroPalette.font(10))
                         .foregroundStyle(RetroPalette.disabledText)
@@ -2443,10 +2470,12 @@ struct SettingsView: View {
                 .padding(8)
             }
 
+            startupAndHelpSettings
+                .id(SettingsTab.about)
+
             Text("Subscription modes use the locally installed CLI and its existing login. API usage is billed by the selected provider.")
                 .font(RetroPalette.font(10))
                 .foregroundStyle(RetroPalette.disabledText)
-                .id(SettingsTab.about)
                 }
                 .padding(.vertical, 2)
             }
@@ -2488,6 +2517,108 @@ struct SettingsView: View {
             saveError = nil
         }
         .onDisappear { stopShortcutCapture() }
+    }
+
+    @ViewBuilder
+    private var spokenReplySettings: some View {
+        Picker("Voice", selection: $speech.voiceIdentifier) {
+            Text("System voice").tag("")
+            ForEach(SpokenVoice.choices(language: speech.language, selected: speech.voiceIdentifier), id: \.identifier) { voice in
+                Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
+            }
+        }
+        Picker("Speaking speed", selection: $speech.spokenRate) {
+            ForEach(SpokenRate.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        Button("Play a test reply") {
+            speech.speak("Hi! I'm \(viewModel.character.title). This is how I sound.")
+        }
+    }
+
+    @ViewBuilder
+    private var speechInputSettings: some View {
+        Picker("Language you speak", selection: Binding(
+            get: { speech.language },
+            set: { newValue in
+                speech.language = newValue
+                Task { await speech.prepareModel() }
+            }
+        )) {
+            Text("Automatic").tag("")
+            ForEach(SpeechLanguage.choices, id: \.self) { Text(SpeechLanguage.title($0)).tag($0) }
+        }
+        Text("Automatic follows your Mac's language for Apple dictation and English for Whisper. Parakeet always detects the language itself.")
+            .font(RetroPalette.font(10))
+            .foregroundStyle(RetroPalette.disabledText)
+        Picker("Microphone", selection: Binding(
+            get: { speech.microphoneUID },
+            set: { newValue in
+                speech.microphoneUID = newValue
+                // The always-on mic holds its device open until restarted.
+                if viewModel.voiceListener.isListening {
+                    viewModel.voiceListener.stop()
+                    Task { await viewModel.voiceListener.start() }
+                }
+            }
+        )) {
+            Text("System default").tag("")
+            let devices = MicrophoneInput.devices()
+            ForEach(devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+            if !speech.microphoneUID.isEmpty, !devices.contains(where: { $0.uniqueID == speech.microphoneUID }) {
+                Text("Not connected (using system default)").tag(speech.microphoneUID)
+            }
+        }
+    }
+
+    private var startupAndHelpSettings: some View {
+        GroupBox("Startup, updates and help") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Open Clippy at login", isOn: Binding(
+                    get: { opensAtLogin },
+                    set: { enabled in
+                        do {
+                            try LoginItem.set(enabled)
+                            loginItemNote = LoginItem.needsApproval
+                                ? "Allow Clippy in System Settings → General → Login Items."
+                                : nil
+                        } catch {
+                            loginItemNote = "Couldn't change this: \(error.localizedDescription)"
+                        }
+                        opensAtLogin = LoginItem.isEnabled
+                    }
+                ))
+                if let loginItemNote {
+                    Text(loginItemNote).foregroundStyle(RetroPalette.errorText)
+                }
+                Toggle("Check for updates once a day", isOn: $viewModel.checksForUpdatesDaily)
+                HStack {
+                    Text(viewModel.updateStatus ?? "Clippy \(UpdateCheck.currentVersion)")
+                    Spacer()
+                    if viewModel.availableUpdate != nil {
+                        Button("Download…") { NSWorkspace.shared.open(UpdateCheck.releasesPage) }
+                    }
+                    Button("Check now") { Task { await viewModel.checkForUpdates() } }
+                }
+                Text("Asks GitHub for the latest version number. Nothing downloads by itself.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
+                Divider()
+                HStack {
+                    Text("Something not working?")
+                    Spacer()
+                    Button(reportCopied ? "Copied" : "Copy a report") {
+                        NSPasteboard.general.clearContents()
+                        reportCopied = NSPasteboard.general.setString(
+                            DiagnosticReport.text(for: viewModel), forType: .string
+                        )
+                    }
+                }
+                Text("Settings, permissions and recent action results. No keys, chats, or anything you said or typed.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
+            }
+            .padding(8)
+        }
     }
 
     private var settingsTabStrip: some View {
