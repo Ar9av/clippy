@@ -7,6 +7,8 @@ public struct RepeatGuard {
     private var pictureBefore: Int?
     private var needsPicture = false
     public private(set) var isStuck = false
+    /// The last turn acted, and nothing looks different.
+    public private(set) var changedNothing = false
 
     public init() {}
 
@@ -16,6 +18,7 @@ public struct RepeatGuard {
     public mutating func beginTurn(controls: Int, picture: Int) {
         isStuck = !current.isEmpty && current == previous && controls == controlsBefore
             && (!needsPicture || picture == pictureBefore)
+        changedNothing = !current.isEmpty && controls == controlsBefore && picture == pictureBefore
         previous = current
         current = []
         controlsBefore = controls

@@ -23,6 +23,11 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
   changed, or if a fast decision model says the request wasn't complete.
 - “Open YouTube” no longer fails for not being an app: the model decides what a
   name that isn't an app or folder means.
+- Removed the faint line above Clippy in Dark Mode.
+- Links and buttons on sites like YouTube now open. Chrome reported success for
+  presses that did nothing; Clippy selects the item and presses Return instead.
+- Clippy no longer says "Done." after only waiting, and tells the model when an
+  action changed nothing.
 - "Open X" first looks for X on screen. Items in view are listed first, closed
   menus no longer crowd out the page, and listed positions now match the screenshot.
 - Return in a box named "Search" no longer asks first.

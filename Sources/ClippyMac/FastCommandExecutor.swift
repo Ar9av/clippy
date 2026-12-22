@@ -432,7 +432,13 @@ final class FastCommandExecutor {
                 ) {
                     throw ScreenAwarenessError.targetUnavailable
                 }
-                if AXUIElementPerformAction(ax, kAXPressAction as CFString) == .success {
+                // Chrome answers "success" for a press the element doesn't
+                // offer, as on YouTube's video links, and then does nothing.
+                if offersPress(ax), AXUIElementPerformAction(ax, kAXPressAction as CFString) == .success {
+                    return "Pressed “\(el.label)”."
+                }
+                try Task.checkCancellation()
+                if ["Link", "Button"].contains(el.role), await focusAndPressReturn(ax, pid: el.pid) {
                     return "Pressed “\(el.label)”."
                 }
             }
@@ -618,6 +624,31 @@ final class FastCommandExecutor {
                 up.post(tap: .cghidEventTap)
             }
         }
+    }
+
+    private func offersPress(_ element: AXUIElement) -> Bool {
+        var names: CFArray?
+        AXUIElementCopyActionNames(element, &names)
+        return (names as? [String] ?? []).contains(kAXPressAction)
+    }
+
+    /// Opens a web link or button from the keyboard, without the pointer.
+    /// Return is sent only once the app says that very element has the focus.
+    private func focusAndPressReturn(_ element: AXUIElement, pid: Int32) async -> Bool {
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        for _ in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(40))
+            if Task.isCancelled { return false }
+            var focused: CFTypeRef?
+            AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused)
+            if let focused, CFEqual(focused, element) {
+                postKeyChord("return", targetPID: pid)
+                return true
+            }
+        }
+        return false
     }
 
     private func postClickToPID(_ pid: Int32, at point: CGPoint) {

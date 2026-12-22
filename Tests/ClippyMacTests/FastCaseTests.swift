@@ -42,6 +42,18 @@ final class FastCaseTests: XCTestCase {
         XCTAssertFalse(stops([1, 1, 1], ["click A", "type C"]))
     }
 
+    func testAPressThatDidNothingIsNoticed() {
+        var guarded = RepeatGuard()
+        guarded.beginTurn(controls: 1, picture: 1)
+        XCTAssertFalse(guarded.changedNothing, "nothing was tried yet")
+        _ = guarded.completesThirdRepeat("click A", onControl: true)
+        guarded.beginTurn(controls: 1, picture: 1)
+        XCTAssertTrue(guarded.changedNothing)
+        _ = guarded.completesThirdRepeat("click A", onControl: true)
+        guarded.beginTurn(controls: 1, picture: 2)
+        XCTAssertFalse(guarded.changedNothing)
+    }
+
     func testNotesReachOnlyTheirOwnApp() {
         var notes = AppNote.adding(" Sign off with\nBest, Sam ", bundleID: "mail", appName: "Mail", to: [])
         XCTAssertEqual(notes.first?.text, "Sign off with Best, Sam")

@@ -143,6 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.backgroundColor = .clear
             window.isOpaque = false
             window.hasShadow = false
+            // In Dark Mode macOS draws a light rim along the top edge, which on
+            // a clear window is a line floating above Clippy. The content is
+            // always light anyway.
+            window.appearance = NSAppearance(named: .aqua)
             window.contentView?.wantsLayer = true
             window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
             window.level = (!isExpanded || floating) ? .floating : .normal

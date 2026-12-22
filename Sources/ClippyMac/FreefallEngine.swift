@@ -468,6 +468,8 @@ final class FreefallEngine: ObservableObject {
             repeats.beginTurn(controls: Self.fingerprint(scan.table, title: scan.windowTitle), picture: frame?.jpegData.hashValue ?? 0)
             if repeats.isStuck {
                 history.append("The last two rounds were identical and the screen did not change. Do something different, or say what is in the way and finish.")
+            } else if repeats.changedNothing {
+                history.append("The screen has not changed since that. It may still be loading, or it may not have worked, so don't report it as done yet.")
             }
 
             let request = StreamingCommandRequest(
@@ -495,6 +497,7 @@ final class FreefallEngine: ObservableObject {
             var doneSummary: String?
             var rejectedThisTurn = false
             var needsFreshLook = false // A click was skipped because the screen changed.
+            var waited = false
 
             for try await event in early?.reply ?? StreamingCommandClient.stream(request) {
                 try Task.checkCancellation()
@@ -607,7 +610,7 @@ final class FreefallEngine: ObservableObject {
                     }
 
                     if mode.postsInput, cmd.isActingCommand {
-                        let stop = ActionStopView(summary: cmd.displaySummary) { [weak self] in self?.requestStop() }
+                        let stop = ActionStopView(summary: Self.doing(cmd, in: scan.table)) { [weak self] in self?.requestStop() }
                         // Give the window server a moment, or the click
                         // about to be posted would land on the panel.
                         if actionPanel.show(stop, beside: target) {
@@ -642,6 +645,7 @@ final class FreefallEngine: ObservableObject {
                             if cmd.isActingCommand {
                                 didActThisTurn = true
                             }
+                            if case .wait = cmd { waited = true }
                         }
                     } catch is CancellationError {
                         liveSteps[stepIndex].status = .skipped
@@ -672,7 +676,7 @@ final class FreefallEngine: ObservableObject {
                     onSpeak(statusLine ?? "")
                     return statusLine ?? ""
                 }
-            } else if !didActThisTurn || mode == .guide || mode == .dryRun {
+            } else if !(didActThisTurn || waited) || mode == .guide || mode == .dryRun { // It waited in order to look again.
                 let summary = spokenLines.isEmpty
                     ? (statusLine ?? "Done.")
                     : spokenLines.joined(separator: "\n")
@@ -686,6 +690,17 @@ final class FreefallEngine: ObservableObject {
         let fallback = spokenLines.last ?? "Finished the steps I could see. Let me know if you want me to keep going."
         statusLine = fallback
         return fallback
+    }
+
+    /// Beside the Stop button. "Press #55" reads like something for the user to do.
+    private static func doing(_ command: FreefallCommand, in table: IndexedElementTable) -> String {
+        switch command {
+        case .pressElement(let index): "Clicking “\(table.element(index)?.label ?? "it")”…"
+        case .typeElement(let index, _): "Typing into “\(table.element(index)?.label ?? "it")”…"
+        case .click: "Clicking here…"
+        case .type: "Typing…"
+        default: command.displaySummary
+        }
     }
 
     /// Controls are renumbered on every scan, so `#4` alone doesn't say what was pressed.
