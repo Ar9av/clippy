@@ -135,7 +135,7 @@ struct FreefallLiveStepsBanner: View {
                         .foregroundStyle(RetroPalette.text)
                     Spacer()
                     Button("Stop") {
-                        freefall.stopAll(reason: "Stopped by user.")
+                        freefall.requestStop()
                     }
                 }
                 ForEach(freefall.liveSteps.suffix(5)) { step in
@@ -327,9 +327,14 @@ struct FloatingMicBadge: View {
                 Image(systemName: active ? "mic.fill" : "mic.slash")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(RetroPalette.text)
-                Text(hearing ? "Hearing…" : (active ? "Listening" : "Right ⌘"))
+                Text(voiceListener.caption ?? (active ? "Listening" : "Right ⌘"))
                     .font(RetroPalette.font(9, bold: active))
                     .foregroundStyle(RetroPalette.text)
+                    .lineLimit(1)
+                    // The newest words are the ones worth seeing.
+                    .truncationMode(.head)
+                    .frame(maxWidth: 130)
+                    .fixedSize()
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 3)

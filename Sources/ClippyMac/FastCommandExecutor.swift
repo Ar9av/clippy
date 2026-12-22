@@ -33,17 +33,7 @@ final class FastCommandExecutor {
     ) -> (table: IndexedElementTable, appName: String, windowTitle: String, pid: Int32) {
         liveAXElements.removeAll()
 
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let targetApp: NSRunningApplication?
-        if let bundleID = privateAppBundleID {
-            targetApp = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundleID }
-        } else if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
-            targetApp = front
-        } else {
-            targetApp = NSWorkspace.shared.runningApplications.first {
-                $0.activationPolicy == .regular && $0.processIdentifier != ownPID && !$0.isHidden
-            }
-        }
+        let targetApp = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)
 
         guard let app = targetApp, AXIsProcessTrusted() else {
             let name = targetApp?.localizedName ?? ""
@@ -164,6 +154,59 @@ final class FastCommandExecutor {
         return (table, appName, windowTitle, pid)
     }
 
+    /// Where `command` will land, in global top-left points. Nil when it has
+    /// no place on screen (typing, key chords, opening an app).
+    nonisolated static func targetRect(
+        for command: FreefallCommand,
+        table: IndexedElementTable?,
+        frameSize: CGSize,
+        displayFrame: CGRect
+    ) -> CGRect? {
+        func around(_ x: Double, _ y: Double) -> CGRect {
+            let point = screenPoint(x, y, frameSize: frameSize, displayFrame: displayFrame)
+            return CGRect(x: point.x - 12, y: point.y - 12, width: 24, height: 24)
+        }
+        switch command {
+        case .click(let x, let y, _, _), .doubleClick(let x, let y), .move(let x, let y), .scroll(let x, let y, _, _):
+            return around(x, y)
+        case .drag(let x1, let y1, let x2, let y2):
+            return around(x1, y1).union(around(x2, y2))
+        case .pressElement(let index), .focusElement(let index), .typeElement(let index, _):
+            guard let element = table?.element(index) else { return nil }
+            // Clicks go to the centre, and nothing fits beside a whole editor.
+            if element.frame.width > 400 || element.frame.height > 200 {
+                return CGRect(x: element.center.x - 20, y: element.center.y - 20, width: 40, height: 40)
+            }
+            return element.frame
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func screenPoint(
+        _ x: Double, _ y: Double, frameSize: CGSize, displayFrame: CGRect
+    ) -> CGPoint {
+        let sx = frameSize.width > 0 ? displayFrame.width / frameSize.width : 1.0
+        let sy = frameSize.height > 0 ? displayFrame.height / frameSize.height : 1.0
+        return CGPoint(
+            x: displayFrame.origin.x + CGFloat(x) * sx,
+            y: displayFrame.origin.y + CGFloat(y) * sy
+        )
+    }
+
+    /// Drive mode presses real keys, which go to whichever app is active.
+    /// That is Clippy itself when the command was typed into Clippy.
+    private func leaveClippy(for pid: Int32?) async {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier
+                == ProcessInfo.processInfo.processIdentifier,
+              let pid, let app = NSRunningApplication(processIdentifier: pid) else { return }
+        NSApp.yieldActivation(to: app)
+        app.activate()
+        for _ in 0..<10 where !app.isActive {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+    }
+
     /// Executes a single validated `FreefallCommand` under `mode`.
     func execute(
         _ command: FreefallCommand,
@@ -173,12 +216,7 @@ final class FastCommandExecutor {
         displayFrame: CGRect
     ) async throws -> String {
         func screenPoint(px x: Double, py y: Double) -> CGPoint {
-            let sx = frameSize.width > 0 ? displayFrame.width / frameSize.width : 1.0
-            let sy = frameSize.height > 0 ? displayFrame.height / frameSize.height : 1.0
-            return CGPoint(
-                x: displayFrame.origin.x + CGFloat(x) * sx,
-                y: displayFrame.origin.y + CGFloat(y) * sy
-            )
+            Self.screenPoint(x, y, frameSize: frameSize, displayFrame: displayFrame)
         }
 
         // Overlay / non-acting commands run identically in every mode
@@ -328,6 +366,12 @@ final class FastCommandExecutor {
                 postKeyChord(chord, targetPID: pid)
                 return "Pressed \(chord) in \(table?.appName ?? "target app")."
             }
+            await leaveClippy(for: table?.pid)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    != ProcessInfo.processInfo.processIdentifier else {
+                throw ScreenAwarenessError.noExternalApp
+            }
+            try Task.checkCancellation()
             postKeyChord(chord, targetPID: nil)
             return "Pressed \(chord)."
 

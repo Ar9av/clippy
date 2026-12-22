@@ -200,6 +200,10 @@ final class ScreenAwarenessService {
         let scopedSCApp: SCRunningApplication? = privateBundleID.flatMap { bid in
             content.applications.first { $0.bundleIdentifier == bid }
         }
+        // `captureDisplay` takes the whole screen when it is given no app.
+        if let privateBundleID, scopedSCApp == nil {
+            throw ScreenAwarenessError.appNotFound(privateBundleID)
+        }
         let displaysToCapture = privateBundleID != nil ? [anchorDisplay] : content.displays
         var displayShots: [DisplayShot] = []
         var anchorImage: CGImage?
@@ -1364,6 +1368,20 @@ final class ScreenAwarenessService {
             _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration)
             await waitUntil(timeout: .milliseconds(300)) { running.isActive }
         }
+    }
+
+    /// The app a command is about. Asking Clippy something makes Clippy the
+    /// frontmost app, so then it is the one directly behind it. May be a
+    /// restricted app: the safety gate refuses those by name.
+    func commandTarget(privateAppBundleID: String?) -> NSRunningApplication? {
+        if let privateAppBundleID {
+            return NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == privateAppBundleID }
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            return front
+        }
+        return topmostExternalApplication(includeRestricted: true) ?? lastExternalApplication
     }
 
     private func topmostExternalApplication(includeRestricted: Bool = false) -> NSRunningApplication? {

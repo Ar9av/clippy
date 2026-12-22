@@ -19,6 +19,8 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
         let displayFrame: CGRect
         let timestamp: TimeInterval
         let changedRect: CGRect?
+        /// The Private-mode app this frame was limited to; nil is the whole screen.
+        let scope: String?
     }
 
     private let lock = NSLock()
@@ -104,16 +106,17 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
 
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-            try await newStream.startCapture()
-
+            // Before capture starts, so every frame is stamped with its own scope.
             lock.withLock {
                 self.stream = newStream
                 self.displayFrame = display.frame
                 self.privateAppBundleID = privateAppBundleID
-                self.isRunning = true
+                self.latest = nil
                 self.gate.reset()
                 self.history.clear()
             }
+            try await newStream.startCapture()
+            lock.withLock { self.isRunning = self.stream === newStream }
         } catch {
             // Stream startup can fail transiently if permissions aren't granted yet;
             // on-demand capture remains available as a fallback.
@@ -141,8 +144,7 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let now = Date().timeIntervalSinceReferenceDate
-        let cachedMatchesScope = lock.withLock { self.privateAppBundleID == privateAppBundleID }
-        if cachedMatchesScope, let cached = latestFrame, (now - cached.timestamp) < 3.0 {
+        if let cached = latestFrame, Self.canReuse(cached, scope: privateAppBundleID, now: now) {
             return cached
         }
 
@@ -180,15 +182,21 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
                 pixelSize: CGSize(width: cgImage.width, height: cgImage.height),
                 displayFrame: display.frame,
                 timestamp: Date().timeIntervalSinceReferenceDate,
-                changedRect: nil
+                changedRect: nil,
+                scope: privateAppBundleID
             )
             lock.withLock {
                 latest = captured
             }
             return captured
         } catch {
-            return latestFrame
+            // Never the cached frame: it may be old, or of the whole screen.
+            return nil
         }
+    }
+
+    static func canReuse(_ frame: CapturedFrame, scope: String?, now: TimeInterval) -> Bool {
+        frame.scope == scope && now - frame.timestamp < 3.0
     }
 
     // MARK: - SCStreamOutput
@@ -231,6 +239,11 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
               let jpeg = encodeJPEG(cgImage: cgImage) else { return }
 
         lock.lock()
+        // A late frame from a stream that has been replaced.
+        guard stream === self.stream else {
+            lock.unlock()
+            return
+        }
         let frameRect = displayFrame
         history.record(timestamp: now, changedRect: eval.changedRect)
         latest = CapturedFrame(
@@ -238,15 +251,18 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
             pixelSize: CGSize(width: width, height: height),
             displayFrame: frameRect,
             timestamp: now,
-            changedRect: eval.changedRect
+            changedRect: eval.changedRect,
+            scope: privateAppBundleID
         )
         lock.unlock()
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.lock()
-        isRunning = false
-        self.stream = nil
+        if stream === self.stream {
+            isRunning = false
+            self.stream = nil
+        }
         lock.unlock()
     }
 

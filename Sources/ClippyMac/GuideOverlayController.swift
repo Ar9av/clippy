@@ -22,10 +22,22 @@ final class GuideOverlayController {
                 return id
             }
         }
+
+        /// The point that decides which display it is drawn on.
+        var anchor: CGPoint {
+            switch self {
+            case .circle(_, let center, _): return center
+            case .arrow(_, _, let end): return end
+            case .highlight(_, let rect): return CGPoint(x: rect.midX, y: rect.midY)
+            case .label(_, let point, _): return point
+            }
+        }
     }
 
     final class Model: ObservableObject {
         @Published var shapes: [Shape] = []
+        /// Shapes are global; the canvas starts at its own display's corner.
+        @Published var origin = CGPoint.zero
     }
 
     private let model = Model()
@@ -33,7 +45,7 @@ final class GuideOverlayController {
     private var autoClearTask: Task<Void, Never>?
 
     func add(_ shape: Shape, autoClearAfter seconds: TimeInterval = 12) {
-        ensurePanel()
+        ensurePanel(at: shape.anchor)
         model.shapes.append(shape)
         if model.shapes.count > 16 {
             model.shapes.removeFirst(model.shapes.count - 16)
@@ -57,8 +69,10 @@ final class GuideOverlayController {
         panel?.orderOut(nil)
     }
 
-    private func ensurePanel() {
-        let screenFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    private func ensurePanel(at point: CGPoint) {
+        let screen = NSScreen.screens.first { $0.topLeftFrame.contains(point) } ?? NSScreen.main
+        let screenFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        model.origin = screen?.topLeftFrame.origin ?? .zero
         if let existing = panel {
             if existing.frame != screenFrame {
                 existing.setFrame(screenFrame, display: true)
@@ -92,6 +106,7 @@ private struct GuideOverlayCanvas: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Canvas { ctx, _ in
+                ctx.translateBy(x: -model.origin.x, y: -model.origin.y)
                 for shape in model.shapes {
                     switch shape {
                     case .circle(_, let center, let radius):
@@ -166,7 +181,7 @@ private struct GuideOverlayCanvas: View {
                         .background(Color(red: 1.0, green: 1.0, blue: 0.88)) // Classic Win98 #FFFFE1 tooltip
                         .overlay(Rectangle().stroke(Color.black, lineWidth: 1))
                         .shadow(color: .black.opacity(0.25), radius: 2, x: 2, y: 2)
-                        .position(x: point.x, y: max(22, point.y - 24))
+                        .position(x: point.x - model.origin.x, y: max(22, point.y - model.origin.y - 24))
                 }
             }
         }

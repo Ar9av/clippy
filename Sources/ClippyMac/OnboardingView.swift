@@ -1,4 +1,5 @@
 import AppKit
+import ClippyCore
 import Speech
 import SwiftUI
 
@@ -6,6 +7,7 @@ import SwiftUI
 struct OnboardingView: View {
     @ObservedObject var permissions: PermissionsModel
     @ObservedObject var speech: SpeechService
+    @EnvironmentObject private var viewModel: ChatViewModel
     let onFinish: () -> Void
 
     var body: some View {
@@ -14,13 +16,15 @@ struct OnboardingView: View {
                 Text("Welcome to Clippy")
                     .font(RetroPalette.font(14, bold: true))
                     .foregroundStyle(RetroPalette.text)
-                Text("Fast voice & screen assistant with instant commands, streaming actions, and 4 modes (Dry-run, Background, Drive, Guide). Press Esc twice anytime to stop everything.")
+                Text("Tell Clippy what to do by voice or text and it does it on your screen. Press Esc twice anytime to stop everything.")
                     .font(RetroPalette.font(11))
                     .foregroundStyle(RetroPalette.text)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    safetyGroup
+
                     permissionRow(
                         title: "Accessibility",
                         why: "Lets Clippy press buttons, type into fields in Background mode, and detect Esc×2 / mouse takeover.",
@@ -31,7 +35,7 @@ struct OnboardingView: View {
 
                     permissionRow(
                         title: "Screen Recording",
-                        why: "Streams change-gated screen frames to Clippy so it can see what you're working on with ~0ms capture wait.",
+                        why: "Lets Clippy see what you're working on. Your screen is captured while Clippy runs; it is kept in memory until you ask for something.",
                         granted: permissions.screenRecordingGranted,
                         enable: { ScreenAwarenessService.shared.requestPermissions() },
                         openSettings: { ScreenAwarenessService.shared.openScreenRecordingSettings() }
@@ -70,6 +74,35 @@ struct OnboardingView: View {
         .retroWindow(title: "Clippy Setup Wizard", onClose: onFinish)
         .retroDialog()
         .onAppear { permissions.refresh() }
+    }
+
+    private var safetyGroup: some View {
+        GroupBox("Before you start") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("When you ask about your screen, a picture of it and your request go to \(viewModel.provider.title)\(viewModel.provider == .local ? ", on this Mac" : ""). You can limit Clippy to one app, or change where requests go, in Settings.")
+                    .font(RetroPalette.font(11))
+                    .foregroundStyle(RetroPalette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("What may Clippy do?")
+                    .font(RetroPalette.font(11, bold: true))
+                    .foregroundStyle(RetroPalette.text)
+                RetroRadioGroup(
+                    options: [ExecutionMode.dryRun, .background, .drive].map { ($0, $0.title) },
+                    selection: $viewModel.executionMode
+                )
+                Text(viewModel.executionMode.detail)
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.text)
+                HStack {
+                    Button("Practice") { viewModel.practiceDryRun() }
+                    Text("Shows where a click would land. Nothing is clicked.")
+                        .font(RetroPalette.font(10))
+                        .foregroundStyle(RetroPalette.text)
+                }
+            }
+            .padding(6)
+        }
     }
 
     private var dictationEngineGroup: some View {

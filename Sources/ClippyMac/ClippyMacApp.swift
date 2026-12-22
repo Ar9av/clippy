@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.configureWindows(expanded: false)
             self?.startPointerPassthroughMonitoring()
         }
+        CommandBoxHotKey.register()
         // Follow the display you're actually working on. `.canJoinAllSpaces`
         // above only spans Spaces — an NSWindow still lives on exactly one
         // screen, so on a multi-monitor setup Clippy would otherwise stay
@@ -138,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // hidden-titlebar-buttons, forced-floating-level, forced-resize
             // treatment as the main balloon/chat window, which is why the
             // Settings sheet used to render with broken chrome.
-            guard !window.isSheet, window.identifier != clippyOverlayWindowIdentifier else { continue }
+            guard window.isAssistantWindow else { continue }
             window.backgroundColor = .clear
             window.isOpaque = false
             window.hasShadow = false
@@ -214,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func moveClippyWindows(onto target: NSScreen) {
         for window in NSApplication.shared.windows {
-            guard !window.isSheet, window.identifier != clippyOverlayWindowIdentifier else { continue }
+            guard window.isAssistantWindow else { continue }
             // Comparing against the window's live screen rather than a cached
             // "current display" keeps this correct when the window was dragged
             // to another monitor by hand.
@@ -229,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reclaimOffscreenWindows() {
         guard let fallback = NSScreen.main else { return }
         for window in NSApplication.shared.windows {
-            guard !window.isSheet, window.identifier != clippyOverlayWindowIdentifier else { continue }
+            guard window.isAssistantWindow else { continue }
             guard window.screen == nil else { continue }
             reposition(window, onto: fallback)
         }
@@ -361,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // The screen-highlight overlays are ours but are not chat windows:
             // they can cover a whole display, and making them catch the pointer
             // swallows every click meant for the app underneath.
-            guard window.identifier != clippyOverlayWindowIdentifier else { continue }
+            guard window.isAssistantWindow else { continue }
             fitWindowToContent(window)
 
             // Expanded chat and sheets fill their window for real, so the whole
@@ -451,6 +452,9 @@ struct ClippyMacApp: App {
                     Task { await viewModel.speech.toggleListening() }
                 }
             }
+        }
+        MenuBarExtra("Clippy", systemImage: "paperclip") {
+            MenuBarMenu(viewModel: viewModel)
         }
     }
 }

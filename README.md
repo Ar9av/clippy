@@ -44,6 +44,7 @@
 ## Highlights
 
 - **Zero-LLM instant commands (`< 1 ms`)**: `"scroll down"`, `"a little more"`, `"next tab"`, `"zoom in"`, `"open Safari"`, `"open github.com"`, `"click"`, `"type hello"`, `"press cmd+t"`, `"can you hear me?"` run locally with no model call and no API key.
+- **Command box (`⌥⇧Space`)**: Ask Clippy something from any app, or use the paperclip in the menu bar.
 - **Always-on mic (`Right ⌘`)**: Tap **Right Command** from any app (or click the floating Win98 LED mic badge) to toggle hands-free continuous listening powered by adaptive `EnergyVAD` + on-device **Parakeet v3** (Neural Engine), **Whisper**, or **Apple Speech**.
 - **Continuous screen stream + line-by-line SSE**: 4 FPS change-gated `ScreenCaptureKit` capture (`256×160` luma `FrameGate`), `#1..#N` AX control indexing, and streaming one-command-per-line execution — actions dispatch as tokens arrive, with zero "Run plan" interruptions.
 - **Four execution modes**:
@@ -56,7 +57,7 @@
 
 ## Safety & Guardrails
 
-- **Esc twice** within 1 second stops everything from any app; touching the mouse or keyboard pauses Drive/Dry-run immediately.
+- **Esc twice** within 1 second stops everything from any app, as does saying "stop" with the mic on; touching the mouse or keyboard pauses Drive/Dry-run immediately.
 - **Fail-closed Prismor policy** ([`Resources/prismor-policy.yaml`](Resources/prismor-policy.yaml)): Refuses or confirms before irreversible actions — Send, Submit, Buy, Pay, Delete, Quit/Close, and every password/secure field.
 - **Private App Mode**: Restrict capture and automation to a single app in Settings — fails closed if that app isn't running, and always masks focused password fields.
 
@@ -72,7 +73,7 @@
 Requires macOS 14+, Xcode Command Line Tools, and Swift 5.10+:
 
 ```bash
-swift test                       # 384 unit tests
+swift test                       # 390 unit tests
 swift run clippy-eval --offline  # 12/12 safety eval suite
 ./scripts/build-dmg.sh           # builds build/Clippy-macOS-universal.dmg
 ```

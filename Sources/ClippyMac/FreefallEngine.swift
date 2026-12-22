@@ -39,6 +39,8 @@ final class FreefallEngine: ObservableObject {
     let screenStream = ContinuousScreenStream()
     let safetyMonitor = GlobalSafetyMonitor()
     let guideOverlay = GuideOverlayController()
+    private let actionPanel = ActionPanelController()
+    private var takeoverGraceUntil = Date.distantPast
     let executor: FastCommandExecutor
 
     private var lastScroll: InstantCommandMatcher.ScrollMemory?
@@ -46,7 +48,6 @@ final class FreefallEngine: ObservableObject {
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var countdownTask: Task<Void, Never>?
     private var moodResetTask: Task<Void, Never>?
-    private var runningTask: Task<Void, Never>?
 
     var onStopRequested: ((InterruptDecision) -> Void)?
 
@@ -63,7 +64,8 @@ final class FreefallEngine: ObservableObject {
             guard let self else { return false }
             // Never treat moving the mouse toward Now/Cancel as user takeover
             // while a confirmation prompt is waiting for the user's click.
-            return self.isRunning && self.pendingConfirmation == nil
+            // The same hand is still on the mouse just after the click, too.
+            return self.isRunning && self.pendingConfirmation == nil && Date() >= self.takeoverGraceUntil
         }
         safetyMonitor.onDecision = { [weak self] decision in
             guard let self else { return }
@@ -105,6 +107,7 @@ final class FreefallEngine: ObservableObject {
     }
 
     func approveConfirmation() {
+        takeoverGraceUntil = Date().addingTimeInterval(0.8)
         resolveConfirmation(approved: true)
     }
 
@@ -112,9 +115,14 @@ final class FreefallEngine: ObservableObject {
         resolveConfirmation(approved: false)
     }
 
+    /// The Stop buttons. `stopAll` only resets this engine; the task driving
+    /// it belongs to the view model, which cancels it in `onStopRequested`.
+    func requestStop() {
+        stopAll(reason: "Stopped.")
+        onStopRequested?(.singleEscape)
+    }
+
     func stopAll(reason: String? = nil) {
-        runningTask?.cancel()
-        runningTask = nil
         resolveConfirmation(approved: false)
         guideOverlay.clear()
         isRunning = false
@@ -173,30 +181,18 @@ final class FreefallEngine: ObservableObject {
         privateAppBundleID: String?,
         onSpeak: (String) -> Void
     ) async -> String? {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let targetApp: NSRunningApplication?
-        if let bundleID = privateAppBundleID {
-            targetApp = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })
-        } else if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
-            targetApp = front
-        } else {
-            targetApp = NSWorkspace.shared.runningApplications.first {
-                $0.activationPolicy == .regular && $0.processIdentifier != ownPID && !$0.isHidden
-            }
-        }
+        let targetApp = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)
         let activeApp = targetApp?.localizedName ?? ""
         let targetPID = targetApp?.processIdentifier ?? 0
         let instantTable = targetPID > 0
             ? IndexedElementTable(generation: 0, appName: activeApp, pid: targetPID, elements: [])
             : nil
 
-        let displayFrame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        // Convert AppKit bottom-left mouse location to top-left screen coordinates
-        let mouseAppKit = NSEvent.mouseLocation
-        let pointer = CGPoint(
-            x: mouseAppKit.x - displayFrame.origin.x,
-            y: displayFrame.maxY - mouseAppKit.y
-        )
+        // Global top-left points, which is what events and Accessibility use.
+        // AppKit's own origin differs on any display but the primary one.
+        let displayFrame = NSScreen.main?.topLeftFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let mouse = CGEvent(source: nil)?.location ?? .zero
+        let pointer = CGPoint(x: mouse.x - displayFrame.minX, y: mouse.y - displayFrame.minY)
 
         guard let match = InstantCommandMatcher.match(
             text,
@@ -218,6 +214,7 @@ final class FreefallEngine: ObservableObject {
 
         var outcomes: [String] = []
         for (idx, command) in match.commands.enumerated() {
+            if Task.isCancelled { return "Stopped." }
             liveSteps[idx].status = .running
             let verdict = CommandSafetyGate.evaluate(
                 command,
@@ -234,10 +231,17 @@ final class FreefallEngine: ObservableObject {
                 return reason
 
             case .confirm(let reason):
-                let approved = await requestConfirmation(commandSummary: command.displaySummary, reason: reason)
+                let approved = await requestConfirmation(
+                    commandSummary: command.displaySummary,
+                    reason: reason,
+                    target: FastCommandExecutor.targetRect(
+                        for: command, table: instantTable, frameSize: displayFrame.size, displayFrame: displayFrame
+                    )
+                )
                 ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
                 guard approved else {
                     liveSteps[idx].status = .skipped
+                    if Task.isCancelled { return "Stopped." }
                     statusLine = "Cancelled."
                     return "Cancelled: \(command.displaySummary)"
                 }
@@ -269,6 +273,9 @@ final class FreefallEngine: ObservableObject {
                 ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "ok", durationMs: ms, detail: result)
                 liveSteps[idx].status = .done
                 outcomes.append(result)
+            } catch is CancellationError {
+                liveSteps[idx].status = .skipped
+                return "Stopped."
             } catch {
                 let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
                 ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
@@ -312,6 +319,7 @@ final class FreefallEngine: ObservableObject {
         defer {
             isRunning = false
             resolveConfirmation(approved: false)
+            actionPanel.hide()
         }
 
         var history: [String] = []
@@ -329,7 +337,7 @@ final class FreefallEngine: ObservableObject {
                 onSpeak(msg)
                 return msg
             }
-            let displayFrame = frame?.displayFrame ?? NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+            let displayFrame = frame?.displayFrame ?? NSScreen.main?.topLeftFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
             let frameSize = frame?.pixelSize ?? displayFrame.size
             let baseTimestamp = frame?.timestamp ?? Date().timeIntervalSinceReferenceDate
 
@@ -387,6 +395,10 @@ final class FreefallEngine: ObservableObject {
                         elements: scan.table
                     )
 
+                    let target = FastCommandExecutor.targetRect(
+                        for: cmd, table: scan.table, frameSize: frameSize, displayFrame: displayFrame
+                    )
+
                     switch verdict {
                     case .deny(let reason):
                         liveSteps[stepIndex].status = .failed
@@ -399,8 +411,10 @@ final class FreefallEngine: ObservableObject {
                     case .confirm(let reason):
                         let approved = await requestConfirmation(
                             commandSummary: cmd.displaySummary,
-                            reason: reason
+                            reason: reason,
+                            target: target
                         )
+                        try Task.checkCancellation()
                         ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? "confirmed" : "cancelled", detail: reason)
                         guard approved else {
                             liveSteps[stepIndex].status = .skipped
@@ -422,6 +436,15 @@ final class FreefallEngine: ObservableObject {
                         ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "stale_pixel")
                         rejectedThisTurn = true
                         continue
+                    }
+
+                    if mode.postsInput, cmd.isActingCommand {
+                        let stop = ActionStopView(summary: cmd.displaySummary) { [weak self] in self?.requestStop() }
+                        // Give the window server a moment, or the click
+                        // about to be posted would land on the panel.
+                        if actionPanel.show(stop, beside: target) {
+                            try await Task.sleep(for: .milliseconds(40))
+                        }
                     }
 
                     let actionStart = Date()
@@ -452,6 +475,9 @@ final class FreefallEngine: ObservableObject {
                                 didActThisTurn = true
                             }
                         }
+                    } catch is CancellationError {
+                        liveSteps[stepIndex].status = .skipped
+                        throw CancellationError()
                     } catch {
                         let ms = Int(Date().timeIntervalSince(actionStart) * 1000)
                         ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
@@ -490,13 +516,14 @@ final class FreefallEngine: ObservableObject {
 
     // MARK: - Confirmation Countdown (10s, Fail-Safe Cancel)
 
-    private func requestConfirmation(commandSummary: String, reason: String) async -> Bool {
+    private func requestConfirmation(commandSummary: String, reason: String, target: CGRect?) async -> Bool {
         resolveConfirmation(approved: false)
         pendingConfirmation = PendingCommandConfirmation(
             commandSummary: commandSummary,
             reason: reason,
             secondsRemaining: 10
         )
+        actionPanel.show(FreefallConfirmationBanner(freefall: self).frame(width: 270), beside: target)
 
         return await withCheckedContinuation { continuation in
             confirmationContinuation = continuation
@@ -519,6 +546,7 @@ final class FreefallEngine: ObservableObject {
         countdownTask?.cancel()
         countdownTask = nil
         pendingConfirmation = nil
+        actionPanel.hide()
         if let continuation = confirmationContinuation {
             confirmationContinuation = nil
             continuation.resume(returning: approved)

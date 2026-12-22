@@ -129,6 +129,9 @@ struct ContentView: View {
             ChatHistoryView()
                 .environmentObject(viewModel)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .clippyToggleCommandBox)) { _ in
+            toggleCommandBox()
+        }
         .onChange(of: speech.isListening) { _, isListening in
             if isListening { draftBeforeDictation = viewModel.draft }
         }
@@ -665,6 +668,32 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 4)
                 .stroke(Color.blue.opacity(0.35))
         )
+    }
+
+    /// The balloon's own text field, from any app. A second press puts it
+    /// away and hands the keyboard back.
+    private func toggleCommandBox() {
+        guard !viewModel.showOnboarding else { return }
+        let window = NSApp.windows.first(where: \.isAssistantWindow)
+        if !viewModel.isExpanded, compactBalloonVisible, compactInputActive, window?.isKeyWindow == true {
+            compactInputActive = false
+            compactInputFocused = false
+            setCompactBalloonVisible(false)
+            if let app = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: nil) {
+                NSApp.yieldActivation(to: app)
+                app.activate()
+            }
+            return
+        }
+        AssistantActivation.bringForward()
+        guard !viewModel.isExpanded else { return }
+        balloonAutoHideTask?.cancel()
+        balloonAutoHideTask = nil
+        setCompactBalloonVisible(true)
+        compactInputActive = true
+        // Re-asserted, or a field that was already marked focused stays put.
+        compactInputFocused = false
+        DispatchQueue.main.async { compactInputFocused = true }
     }
 
     private func sendCompactMessage() {

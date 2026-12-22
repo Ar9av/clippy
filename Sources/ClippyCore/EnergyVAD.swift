@@ -61,6 +61,9 @@ public final class EnergyVAD {
         self.config = config
     }
 
+    /// What has been said so far in the open utterance, for live captions.
+    public var currentUtterance: [Float] { utterance }
+
     public func reset() {
         inSpeech = false
         consecutiveSpeechFrames = 0
@@ -166,6 +169,68 @@ public final class EnergyVAD {
         let completed = utterance
         reset()
         return .utteranceComplete(completed)
+    }
+}
+
+/// Notices someone talking over Clippy's own voice. The microphone hears the
+/// speakers too, so the bar is the loudest Clippy has been lately plus a
+/// margin, not the room's noise floor.
+public struct BargeInDetector {
+    // ponytail: level-based. On loud speakers you must talk over Clippy; use
+    // echo cancellation if that turns out to be too hard in practice.
+    public var marginDB = 6.0
+    public var minimumDB = -40.0
+    private let calibrationFrames = 15 // 600 ms
+    private let requiredFrames = 3     // 120 ms
+    private var seen = 0
+    private var run = 0
+    private var echoPeakDB = -96.0
+    private var loudestDB = -96.0
+
+    public init() {}
+
+    /// It was only Clippy, or a noise: do not fire at that level again.
+    public mutating func falseAlarm() {
+        echoPeakDB = max(echoPeakDB, loudestDB)
+        loudestDB = -96
+        run = 0
+    }
+
+    public mutating func feed(_ db: Double) -> Bool {
+        seen += 1
+        if seen > calibrationFrames, db >= max(minimumDB, echoPeakDB + marginDB) {
+            run += 1
+            loudestDB = max(loudestDB, db)
+            return run >= requiredFrames
+        }
+        run = 0
+        loudestDB = -96
+        echoPeakDB = max(db, echoPeakDB - 0.02) // forgets 0.5 dB a second
+        return false
+    }
+}
+
+/// Matches an utterance that is only a request to stop. Whole-utterance on
+/// purpose: "stop the music" is a command, "stop" is not.
+public enum StopPhrase {
+    private static let phrases: Set<String> = [
+        "stop", "stop it", "stop that", "stop talking", "stop everything", "cancel", "cancel that",
+        "never mind", "nevermind", "be quiet", "quiet", "enough", "shut up",
+        "arrête", "para", "pare", "detente", "basta", "ferma", "fermati", "stopp", "halt",
+        "стоп", "止めて", "やめて", "ストップ", "停止", "停", "그만", "멈춰", "रुको", "रुकिए"
+    ]
+
+    public static func matches(_ raw: String, characterName: String) -> Bool {
+        let separators = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .subtracting(CharacterSet(charactersIn: "'’"))
+        var words = raw.lowercased().components(separatedBy: separators).filter { !$0.isEmpty }
+        let fillers: Set<String> = ["hey", "ok", "okay", "hi", "please", "now", "clippy", characterName.lowercased()]
+        while let first = words.first, fillers.contains(first) { words.removeFirst() }
+        while let last = words.last, fillers.contains(last) { words.removeLast() }
+        // "stop, stop, stop"
+        if let first = words.first, words.allSatisfy({ $0 == first }) { words = [first] }
+        return phrases.contains(words.joined(separator: " "))
     }
 }
 

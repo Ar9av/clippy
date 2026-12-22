@@ -230,7 +230,10 @@ final class ChatViewModel: ObservableObject {
         alwaysAutoRunScreenPlans = UserDefaults.standard.object(forKey: "alwaysAutoRunScreenPlans") as? Bool ?? true
         let rawAllowDrive = UserDefaults.standard.object(forKey: "allowDriveMode") as? Bool ?? true
         allowDriveMode = rawAllowDrive
-        let savedMode = ExecutionMode(rawValue: UserDefaults.standard.string(forKey: "executionMode") ?? "") ?? .drive
+        // A first run starts in Dry-run; people already set up keep Drive.
+        let firstRun = !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
+        let savedMode = ExecutionMode(rawValue: UserDefaults.standard.string(forKey: "executionMode") ?? "")
+            ?? (firstRun ? .dryRun : .drive)
         executionMode = (savedMode == .drive && !rawAllowDrive) ? .background : savedMode
         pointerTolerance = PointerTolerance(rawValue: UserDefaults.standard.string(forKey: "pointerTolerance") ?? "") ?? .standard
         useFastStreamingEngine = UserDefaults.standard.object(forKey: "useFastStreamingEngine") as? Bool ?? true
@@ -269,27 +272,29 @@ final class ChatViewModel: ObservableObject {
                 self.continuousListeningEnabled = false
                 self.voiceListener.stop()
             }
-            if decision == .killAll || decision == .userTakeover || self.isLoading || self.isRunningScreenPlan {
-                self.cancelRequest()
-            }
+            // Unconditional: an instant command is neither loading nor a plan.
+            self.cancelRequest()
         }
         freefall.safetyMonitor.onToggleContinuousListening = { [weak self] in
             self?.continuousListeningEnabled.toggle()
         }
         voiceListener.attach(speech: speech)
-        voiceListener.shouldIgnoreAudio = { [weak self] in
-            guard let self else { return true }
-            return self.speech.isSpeaking || self.speech.isListening || self.isLoading || self.isRunningScreenPlan
+        voiceListener.inputPolicy = { [weak self] in
+            guard let self, !self.speech.isListening else { return .off }
+            if self.speech.isSpeaking { return .speaking }
+            return self.isLoading || self.isRunningScreenPlan || self.freefall.isRunning ? .stopOnly : .commands
         }
+        voiceListener.onStop = { [weak self] in self?.stopEverything() }
         voiceListener.characterName = { [weak self] in self?.character.title ?? "Clippy" }
         voiceListener.requireWakeWord = { [weak self] in self?.requireWakeWord ?? false }
         voiceListener.onUtterance = { [weak self] utterance in
             self?.send(utterance)
         }
-        if continuousListeningEnabled {
+        if continuousListeningEnabled, !showOnboarding {
             Task { [weak self] in await self?.voiceListener.start() }
         }
-        if useFastStreamingEngine {
+        // Nothing is captured until the setup window has explained it.
+        if useFastStreamingEngine, !showOnboarding {
             freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
         }
         scheduleUpdateChecks()
@@ -451,7 +456,8 @@ final class ChatViewModel: ObservableObject {
         // typed while a plan is mid-flight would start a second request that
         // overwrites currentRequestTask, orphaning the running plan so
         // neither cancelRequest() nor cancelPendingScreenPlan() can stop it.
-        guard (!text.isEmpty || !pendingAttachments.isEmpty), !isLoading, !isRunningScreenPlan else { return }
+        guard (!text.isEmpty || !pendingAttachments.isEmpty),
+              !isLoading, !isRunningScreenPlan, !freefall.isRunning else { return }
         if let plan = pendingScreenPlan {
             let isStale = Date().timeIntervalSince(plan.createdAt) > Self.pendingPlanConfirmationWindow
             if Self.isAffirmativeConfirmation(text), !plan.hasExecuted, !isStale {
@@ -509,6 +515,7 @@ final class ChatViewModel: ObservableObject {
                     currentRequestTask = nil
                     return
                 }
+                guard !Task.isCancelled else { return }
                 // Not an instant command — proceed to streaming screen engine or normal chat
                 if (requestsScreenPlan || mode == .guide), providerReady {
                     runFreefallStreamingRequest(text: capturedText)
@@ -622,6 +629,8 @@ final class ChatViewModel: ObservableObject {
         PointingChoreographer.shared.cancel()
         freefall.stopAll()
         speech.stopSpeaking()
+        // Before the guard: an instant command sets neither flag.
+        currentRequestTask?.cancel()
         guard isLoading || isRunningScreenPlan else { return }
         if isRunningScreenPlan {
             cancelPendingScreenPlan()
@@ -633,6 +642,14 @@ final class ChatViewModel: ObservableObject {
         isLoading = false
         activityMessage = "Stopped. Your message is still here."
         announce("\(character.title) stopped working on the request.")
+    }
+
+    /// Voice "stop" and the menu bar: whatever is running, and whatever is
+    /// waiting for a yes.
+    func stopEverything() {
+        cancelRequest()
+        if pendingScreenPlan != nil { cancelPendingScreenPlan() }
+        if pendingScreenAction != nil { cancelPendingScreenAction() }
     }
 
     private func startRequest(
@@ -1969,6 +1986,30 @@ final class ChatViewModel: ObservableObject {
     func finishOnboarding() {
         showOnboarding = false
         UserDefaults.standard.set(true, forKey: "hasCompletedOnboarding")
+        // Saved even when untouched, or the next launch would default to Drive.
+        UserDefaults.standard.set(executionMode.rawValue, forKey: "executionMode")
+        if useFastStreamingEngine {
+            freefall.startScreenStreamIfPermitted(privateAppBundleID: privateAppBundleID)
+        }
+        if continuousListeningEnabled {
+            Task { await voiceListener.start() }
+        }
+    }
+
+    /// Draws where a click would land, and clicks nothing.
+    func practiceDryRun() {
+        Task {
+            // Straight to the executor: whichever app is behind the setup
+            // window must not decide whether practice works.
+            let mouse = CGEvent(source: nil)?.location ?? .zero
+            _ = try? await freefall.executor.execute(
+                .click(x: mouse.x, y: mouse.y, button: .left, count: 1),
+                mode: .dryRun,
+                table: nil,
+                frameSize: .zero,
+                displayFrame: .zero
+            )
+        }
     }
 
     func addAttachments(_ urls: [URL]) {

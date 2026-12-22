@@ -11,12 +11,27 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
   of spoken replies. Whisper is no longer English only: picking another
   language downloads its multilingual model.
 - **Insert** on the latest reply types it into the field you were last in.
+- **Say "stop" while Clippy is talking or working.** It works without the wake
+  word. While busy, Clippy listens for nothing else.
+- Captions of what the always-on mic hears, word by word with Parakeet.
+- Confirmations and a **Stop** button appear beside the thing Clippy is about to
+  act on, on whichever screen it is.
+- A menu bar icon, and **⌥⇧Space** to ask Clippy something from any app.
+- Setup explains what leaves your Mac, asks what Clippy may do and offers a
+  practice click. New installs start in Dry-run; existing ones are unchanged.
 - Open at login, a manual or daily update check (off by default), and
   **Copy a report** for bug reports.
 
 ### Fixed
 
 - The **Copy** button on replies is back; a redesign had disconnected it.
+- **Stop** in the action list now cancels the task, and Stop also ends
+  instant commands.
+- Switching to Private mode could reuse a whole-screen picture up to three
+  seconds old.
+- Commands typed into Clippy go to the app behind it, not the first app running.
+- Instant clicks and Guide drawings land in the right place on a second display.
+- Moving the mouse just after approving an action no longer cancels it.
 
 ## [0.3.0] - 2026-12-18
 

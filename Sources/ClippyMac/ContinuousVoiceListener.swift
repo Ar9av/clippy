@@ -15,6 +15,19 @@ final class ContinuousVoiceListener: ObservableObject {
     @Published private(set) var isTranscribing = false
     @Published private(set) var audioLevel: Float = 0
     @Published private(set) var lastError: String?
+    /// What Clippy is hearing, or just heard. Parakeet is quick enough to
+    /// caption word by word; the other engines caption the finished sentence.
+    @Published private(set) var caption: String?
+
+    enum InputPolicy {
+        /// Everything heard is a command.
+        case commands
+        /// Busy: only a request to stop counts.
+        case stopOnly
+        /// Clippy is talking, so the microphone hears Clippy as well.
+        case speaking
+        case off
+    }
 
     private final class SampleChunker: @unchecked Sendable {
         private let lock = NSLock()
@@ -47,10 +60,20 @@ final class ContinuousVoiceListener: ObservableObject {
     private let chunker = SampleChunker(frameSize: 640) // 40 ms at 16 kHz
 
     private weak var speechService: SpeechService?
-    var shouldIgnoreAudio: () -> Bool = { false }
+    var inputPolicy: () -> InputPolicy = { .commands }
+    var onStop: (() -> Void)?
     var characterName: () -> String = { "Clippy" }
     var requireWakeWord: () -> Bool = { false }
     var onUtterance: ((String) -> Void)?
+
+    private var bargeIn = BargeInDetector()
+    private var recentFrames: [[Float]] = []
+    /// Set while Clippy's voice is paused to hear what was said over it.
+    private var isCheckingInterruption = false
+    private var checkedFrames = 0
+    private var framesSinceCaption = 0
+    private var captionTask: Task<Void, Never>?
+    private var captionClearTask: Task<Void, Never>?
 
     func attach(speech: SpeechService) {
         self.speechService = speech
@@ -142,6 +165,8 @@ final class ContinuousVoiceListener: ObservableObject {
         }
         vad.reset()
         chunker.reset()
+        resumeSpeechIfPaused()
+        show(caption: nil)
         isListening = false
         isHearingSpeech = false
         audioLevel = 0
@@ -160,14 +185,35 @@ final class ContinuousVoiceListener: ObservableObject {
     }
 
     private func processFrame(_ frame: [Float]) {
-        // Echo & busy guard: ignore audio while Clippy is speaking or already transcribing
-        if shouldIgnoreAudio() || isTranscribing {
+        let policy = inputPolicy()
+        if policy == .off || isTranscribing {
             if isHearingSpeech {
                 vad.reset()
                 isHearingSpeech = false
             }
+            if policy == .off { resumeSpeechIfPaused() }
             audioLevel = 0
             return
+        }
+
+        if policy == .speaking, !isCheckingInterruption {
+            listenForInterruption(frame)
+            return
+        }
+        if policy != .speaking {
+            isCheckingInterruption = false
+            bargeIn = BargeInDetector()
+            recentFrames.removeAll()
+        } else {
+            // Nobody takes this long to say "stop": carry on talking.
+            checkedFrames += 1
+            if checkedFrames > 60 {
+                vad.reset()
+                isHearingSpeech = false
+                show(caption: nil)
+                resumeSpeechIfPaused()
+                return
+            }
         }
 
         let db = EnergyVAD.rmsDB(of: frame)
@@ -177,20 +223,93 @@ final class ContinuousVoiceListener: ObservableObject {
         case .idle:
             isHearingSpeech = false
         case .speechStarted, .speechContinuing:
-            isHearingSpeech = true
+            if !isHearingSpeech {
+                isHearingSpeech = true
+                framesSinceCaption = 0
+                show(caption: "Hearing you…")
+            }
+            updateLiveCaption()
         case .utteranceComplete(let samples):
             isHearingSpeech = false
-            handleCompletedUtterance(samples)
+            handleCompletedUtterance(samples, stopOnly: policy != .commands)
         }
     }
 
-    private func handleCompletedUtterance(_ samples: [Float]) {
+    private func listenForInterruption(_ frame: [Float]) {
+        if isHearingSpeech {
+            vad.reset()
+            isHearingSpeech = false
+            show(caption: nil)
+        }
+        audioLevel = 0
+        recentFrames.append(frame)
+        if recentFrames.count > 4 { recentFrames.removeFirst() }
+        guard bargeIn.feed(EnergyVAD.rmsDB(of: frame)) else { return }
+        speechService?.pauseSpeaking()
+        isCheckingInterruption = true
+        checkedFrames = 0
+        vad.reset()
+        for recent in recentFrames { _ = vad.feed(recent) }
+        recentFrames.removeAll()
+    }
+
+    private func resumeSpeechIfPaused() {
+        guard isCheckingInterruption else { return }
+        isCheckingInterruption = false
+        bargeIn.falseAlarm()
+        speechService?.continueSpeaking()
+    }
+
+    private func updateLiveCaption() {
+        framesSinceCaption += 1
+        guard framesSinceCaption >= 12, captionTask == nil,
+              let speech = speechService, speech.engine == .parakeet else { return }
+        framesSinceCaption = 0
+        let samples = vad.currentUtterance
+        captionTask = Task { @MainActor [weak self] in
+            let text = await speech.transcribeContinuousSamples(samples)
+            guard let self else { return }
+            self.captionTask = nil
+            if let text, self.isHearingSpeech { self.show(caption: text) }
+        }
+    }
+
+    private func show(caption text: String?, clearAfter seconds: Double? = nil) {
+        captionClearTask?.cancel()
+        caption = text
+        guard let seconds else { return }
+        captionClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.caption = nil
+        }
+    }
+
+    private func handleCompletedUtterance(_ samples: [Float], stopOnly: Bool) {
         guard let speech = speechService else { return }
         isTranscribing = true
+        if caption == "Hearing you…" { show(caption: "Transcribing…") }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.isTranscribing = false }
-            guard let transcript = await speech.transcribeContinuousSamples(samples) else { return }
+            defer {
+                self.isTranscribing = false
+                self.resumeSpeechIfPaused()
+            }
+            await self.captionTask?.value
+            guard let transcript = await speech.transcribeContinuousSamples(samples), self.isListening else {
+                self.show(caption: nil)
+                return
+            }
+            // Before the wake word filter: "stop" has to work without a name.
+            if StopPhrase.matches(transcript, characterName: self.characterName()) {
+                self.isCheckingInterruption = false
+                self.show(caption: "Stopped", clearAfter: 2)
+                ActionLogger.shared.log(kind: "interrupt", summary: "Voice stop", status: "interrupted")
+                self.onStop?()
+                return
+            }
+            self.show(caption: stopOnly ? nil : "“\(transcript)”", clearAfter: 4)
+            guard !stopOnly else { return }
             guard let command = WakeWordFilter.extract(
                 transcript,
                 characterName: self.characterName(),

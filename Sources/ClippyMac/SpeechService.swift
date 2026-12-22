@@ -112,7 +112,13 @@ final class SpeechService: NSObject, ObservableObject, @preconcurrency AVSpeechS
 
     func stopSpeaking() {
         synthesizer.stopSpeaking(at: .immediate)
+        // Not left to the delegate: a missed callback would keep the
+        // always-on mic waiting for a "stop" forever.
+        isSpeaking = false
     }
+
+    func pauseSpeaking() { synthesizer.pauseSpeaking(at: .immediate) }
+    func continueSpeaking() { synthesizer.continueSpeaking() }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         isSpeaking = true
