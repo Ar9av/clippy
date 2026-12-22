@@ -1473,6 +1473,7 @@ final class ChatViewModel: ObservableObject {
         // be done: that is a pointing tour. It used to match "turn on" +
         // "dark mode" and come back as a plan to run.
         if Self.asksToBeShown(normalized) { return false }
+        if AppToolCall.isWanted(for: request) { return true }
         let navigation = [
             "navigate", "go to", "open the", "find the", "find and",
             "click through", "take me to",

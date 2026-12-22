@@ -140,7 +140,7 @@ public final class FrameHistory {
     public let staleRadiusPixels: CGFloat
 
     public init(
-        maxEntries: Int = 32,
+        maxEntries: Int = 300,
         staleAgeSeconds: TimeInterval = 1.5,
         staleRadiusPixels: CGFloat = 48
     ) {

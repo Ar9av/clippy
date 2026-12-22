@@ -3,7 +3,8 @@ import Foundation
 /// Local JSONL action & timing logger modeled after Freefall's `runs/` JSONL
 /// logs. Writes one structured JSON line per event under:
 ///   `~/Library/Application Support/Clippy/logs/actions-YYYY-MM-DD.jsonl`
-/// Never writes API keys or password field contents.
+/// Never writes API keys, password field contents or text Clippy types.
+/// Only this user can read them.
 public final class ActionLogger: @unchecked Sendable {
     public static let shared = ActionLogger()
 
@@ -182,17 +183,20 @@ public final class ActionLogger: @unchecked Sendable {
 
     private func write(_ entry: Entry, date: Date) {
         do {
-            try FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
+            let files = FileManager.default
+            try files.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
+            // Also closes folders made by versions that left them open.
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: logsDirectory.path)
             let url = currentLogURL(for: date)
             var data = try encoder.encode(entry)
             data.append(0x0A) // newline
-            if FileManager.default.fileExists(atPath: url.path),
+            if files.fileExists(atPath: url.path),
                let handle = try? FileHandle(forWritingTo: url) {
                 defer { try? handle.close() }
                 try handle.seekToEnd()
                 try handle.write(contentsOf: data)
             } else {
-                try data.write(to: url, options: .atomic)
+                files.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
             }
         } catch {
             // Logging must never crash or block execution.

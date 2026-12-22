@@ -95,6 +95,8 @@ echo "Signing with: $SIGN_IDENTITY"
 # AVCaptureDevice.requestAccess(for: .audio) is refused outright, with no
 # system prompt and no entry under Privacy & Security > Microphone, so
 # dictation just reports "Microphone permission is required" forever.
+# The personal-information entitlements do the same for the app tools
+# (AppTools.swift): addressbook for Contacts, calendars for Calendar and Reminders.
 # Keep the entitlements plist itself comment-free: AMFI's
 # entitlements parser (unlike a general plist parser) rejects XML comments.
 codesign --force --options runtime --entitlements "$SCRIPT_DIR/Clippy.entitlements" --sign "$SIGN_IDENTITY" "$APP_DIR"

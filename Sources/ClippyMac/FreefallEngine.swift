@@ -40,6 +40,9 @@ final class FreefallEngine: ObservableObject {
     /// (passwords, destructive shell commands) still apply. Deliberately not
     /// saved, so it is off again after a restart.
     var skipsConfirmations = false
+    /// Off by default. See `CommandSafetyGate` for what asks either way.
+    static let asksBeforeTypingKey = "asksBeforeTyping"
+    private var asksBeforeTyping: Bool { UserDefaults.standard.bool(forKey: Self.asksBeforeTypingKey) }
     /// The always-on mic also hears other people, so its requests still ask.
     var startedByAlwaysOnMic = false
     private var isBypassing: Bool { skipsConfirmations && !startedByAlwaysOnMic }
@@ -148,7 +151,7 @@ final class FreefallEngine: ObservableObject {
         switch command {
         case .type, .typeElement:
             activeActionMood = .action(.writing)
-        case .open:
+        case .open, .app:
             activeActionMood = .action(.opening)
         case .click, .doubleClick, .drag, .move, .pressElement, .focusElement:
             activeActionMood = .action(.clicking)
@@ -242,14 +245,16 @@ final class FreefallEngine: ObservableObject {
                 appName: activeApp,
                 elements: nil,
                 clickTarget: clickTarget,
-                returnOnlySearches: await executor.returnOnlySearches(for: command, mode: mode, pid: targetPID)
+                returnOnlySearches: await executor.returnOnlySearches(for: command, mode: mode, pid: targetPID),
+                asksBeforeTyping: asksBeforeTyping,
+                typingDestinations: executor.typingDestinations(for: command, mode: mode, pid: targetPID)
             )
 
             switch verdict {
             case .deny(let reason):
                 liveSteps[idx].status = .failed
                 statusLine = reason
-                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: "denied", detail: reason)
+                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.logSummary, status: "denied", detail: reason)
                 return reason
 
             case .confirm(let reason):
@@ -260,7 +265,7 @@ final class FreefallEngine: ObservableObject {
                         for: command, table: instantTable, frameSize: displayFrame.size, displayFrame: displayFrame
                     )
                 )
-                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.displaySummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: reason)
+                ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: activeApp, summary: command.logSummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: command.logDetail(reason))
                 guard approved else {
                     liveSteps[idx].status = .skipped
                     if Task.isCancelled { return "Stopped." }
@@ -277,7 +282,7 @@ final class FreefallEngine: ObservableObject {
                 liveSteps[idx].status = .failed
                 let msg = "Private mode app is not running — skipped \(command.displaySummary)."
                 statusLine = msg
-                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "denied", detail: msg)
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.logSummary, status: "denied")
                 return msg
             }
 
@@ -292,7 +297,7 @@ final class FreefallEngine: ObservableObject {
                     displayFrame: displayFrame
                 )
                 let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
-                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "ok", durationMs: ms, detail: result)
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.logSummary, status: "ok", durationMs: ms, detail: command.logDetail(result))
                 liveSteps[idx].status = .done
                 outcomes.append(result)
             } catch is CancellationError {
@@ -300,7 +305,7 @@ final class FreefallEngine: ObservableObject {
                 return "Stopped."
             } catch {
                 let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
-                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
+                ActionLogger.shared.log(kind: "instant_command", mode: mode, appName: activeApp, summary: command.logSummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
                 liveSteps[idx].status = .failed
                 if canAskModel, case ScreenAwarenessError.appNotFound = error {
                     needsModelToOpen = true
@@ -323,7 +328,7 @@ final class FreefallEngine: ObservableObject {
         return finalSummary
     }
 
-    /// Records what the model was shown: always the sizes, and the picture
+    /// Records what the model was shown, but not the request: always the sizes, and the picture
     /// itself only if the user asked for that.
     private func logModelRequest(
         goal: String, mode: ExecutionMode, frame: ContinuousScreenStream.CapturedFrame?, scan: FastCommandExecutor.Scan
@@ -337,12 +342,16 @@ final class FreefallEngine: ObservableObject {
             }
         }
         ActionLogger.shared.log(
-            kind: "model_request", mode: mode, appName: scan.appName, summary: goal,
+            kind: "model_request", mode: mode, appName: scan.appName, summary: "\(goal.count) characters",
             detail: "\(shown), \(scan.table.elements.count) controls"
         )
     }
 
-    private func scanControls(privateAppBundleID: String?) -> FastCommandExecutor.Scan {
+    private func scanControls(privateAppBundleID: String?) async -> FastCommandExecutor.Scan {
+        let app = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)
+        if executor.askForContent(pid: app?.processIdentifier ?? 0) {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
         tableGeneration += 1
         return executor.buildElementTable(generation: tableGeneration, privateAppBundleID: privateAppBundleID)
     }
@@ -372,7 +381,8 @@ final class FreefallEngine: ObservableObject {
         headStart = nil // Dropping the unread reply cancels its request.
         guard let frame = await screenStream.freshFrame(privateAppBundleID: privateAppBundleID),
               id == headStartID, !isRunning else { return }
-        let scan = scanControls(privateAppBundleID: privateAppBundleID)
+        let scan = await scanControls(privateAppBundleID: privateAppBundleID)
+        guard id == headStartID, !isRunning else { return }
         let reply = StreamingCommandClient.stream(StreamingCommandRequest(
             userGoal: goal, mode: mode, appName: scan.appName, windowTitle: scan.windowTitle,
             frameJPEG: frame.jpegData, frameSize: frame.pixelSize, displayFrame: frame.displayFrame,
@@ -435,11 +445,14 @@ final class FreefallEngine: ObservableObject {
             isRunning = false
             resolveConfirmation(approved: false)
             actionPanel.hide()
+            Task { await screenStream.setWorking(false) }
         }
+        await screenStream.setWorking(true)
 
         var history: [String] = []
         var spokenLines: [String] = []
-        let maxTurns = 6
+        let maxTurns = 30
+        var hasReadPrivateData = false
         var repeats = RepeatGuard()
 
         for turn in 1...maxTurns {
@@ -463,11 +476,14 @@ final class FreefallEngine: ObservableObject {
             let frameSize = frame?.pixelSize ?? displayFrame.size
             let baseTimestamp = frame?.timestamp ?? Date().timeIntervalSinceReferenceDate
 
-            let scan = early?.scan ?? scanControls(privateAppBundleID: privateAppBundleID)
+            let scan: FastCommandExecutor.Scan
+            if let early { scan = early.scan } else {
+                scan = await scanControls(privateAppBundleID: privateAppBundleID)
+            }
 
             repeats.beginTurn(controls: Self.fingerprint(scan.table, title: scan.windowTitle), picture: frame?.jpegData.hashValue ?? 0)
             if repeats.isStuck {
-                history.append("The last two rounds were identical and the screen did not change. Do something different, or say what is in the way and finish.")
+                history.append("You are repeating the same steps and getting back to the same screen. Do something different, or say what is in the way and finish.")
             } else if repeats.changedNothing {
                 history.append("The screen has not changed since that. It may still be loading, or it may not have worked, so don't report it as done yet.")
             }
@@ -498,6 +514,9 @@ final class FreefallEngine: ObservableObject {
             var rejectedThisTurn = false
             var needsFreshLook = false // A click was skipped because the screen changed.
             var waited = false
+            var readThisTurn = false // The answer only reaches the model next turn.
+            var actedAt: TimeInterval?
+            var opened: [String] = [] // An app may take a moment to come forward.
 
             for try await event in early?.reply ?? StreamingCommandClient.stream(request) {
                 try Task.checkCancellation()
@@ -516,11 +535,18 @@ final class FreefallEngine: ObservableObject {
                         continue
                     }
 
-                    let repeatKey = Self.repeatKey(cmd, in: scan.table)
-                    if cmd.isActingCommand, repeats.completesThirdRepeat(repeatKey ?? "\(cmd)", onControl: repeatKey != nil) {
+                    var isRead = false
+                    if case .app(let call) = cmd { isRead = call.isRead }
+                    if readThisTurn, !isRead {
                         liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .skipped))
-                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "repeating")
-                        let msg = "I tried the same thing twice and nothing on screen changed, so I stopped. Last step: \(cmd.displaySummary)."
+                        continue
+                    }
+
+                    let repeatKey = Self.repeatKey(cmd, in: scan.table)
+                    if cmd.isActingCommand || isRead, repeats.completesThirdRepeat(repeatKey ?? "\(cmd)", onControl: repeatKey != nil) {
+                        liveSteps.append(FreefallStepItem(summary: cmd.displaySummary, status: .skipped))
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "skipped", detail: "repeating")
+                        let msg = "I was repeating myself without getting anywhere, so I stopped. Last step: \(cmd.displaySummary)."
                         statusLine = msg
                         onSpeak(msg)
                         return msg
@@ -539,7 +565,10 @@ final class FreefallEngine: ObservableObject {
                             for: cmd, mode: mode, pid: scan.table.pid, table: didActThisTurn ? nil : scan.table,
                             frameSize: frameSize, displayFrame: displayFrame
                         ),
-                        returnOnlySearches: await executor.returnOnlySearches(for: cmd, mode: mode, pid: scan.table.pid)
+                        returnOnlySearches: await executor.returnOnlySearches(for: cmd, mode: mode, pid: scan.table.pid),
+                        hasReadPrivateData: hasReadPrivateData,
+                        asksBeforeTyping: asksBeforeTyping,
+                        typingDestinations: opened + executor.typingDestinations(for: cmd, mode: mode, pid: scan.table.pid)
                     )
 
                     let target = FastCommandExecutor.targetRect(
@@ -552,7 +581,7 @@ final class FreefallEngine: ObservableObject {
                        screenStream.isPixelStale(point: CGPoint(x: x, y: y), baseTimestamp: baseTimestamp) {
                         liveSteps[stepIndex].status = .skipped
                         history.append("Skipped stale click at (\(Int(x)), \(Int(y))) — screen moved")
-                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "stale_pixel")
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "skipped", detail: "stale_pixel")
                         rejectedThisTurn = true
                         needsFreshLook = true
                         continue
@@ -562,7 +591,7 @@ final class FreefallEngine: ObservableObject {
                     case .deny(let reason):
                         liveSteps[stepIndex].status = .failed
                         history.append("Refused \(cmd.displaySummary): \(reason)")
-                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "denied", detail: reason)
+                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "denied", detail: reason)
                         rejectedThisTurn = true
                         statusLine = reason
                         continue
@@ -576,13 +605,15 @@ final class FreefallEngine: ObservableObject {
                         }
                         let asked = spot()
                         let askedAt = Date().timeIntervalSinceReferenceDate
+                        var question = reason
+                        if case .app(let call) = cmd { question = await executor.appTools.question(for: call) }
                         let approved = await requestConfirmation(
                             commandSummary: cmd.displaySummary,
-                            reason: reason,
+                            reason: question,
                             target: target
                         )
                         try Task.checkCancellation()
-                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: reason)
+                        ActionLogger.shared.log(kind: "safety_gate", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: approved ? (isBypassing ? "bypassed" : "confirmed") : "cancelled", detail: cmd.logDetail(reason))
                         guard approved else {
                             liveSteps[stepIndex].status = .skipped
                             history.append("Not approved by the user: \(cmd.displaySummary)")
@@ -599,7 +630,7 @@ final class FreefallEngine: ObservableObject {
                         guard !changed else {
                             liveSteps[stepIndex].status = .skipped
                             history.append("Skipped \(cmd.displaySummary): something else is there now")
-                            ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "skipped", detail: "target_changed")
+                            ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "skipped", detail: "target_changed")
                             rejectedThisTurn = true
                             needsFreshLook = true
                             continue
@@ -618,18 +649,28 @@ final class FreefallEngine: ObservableObject {
                         }
                     }
 
+                    // Even if it then fails, which may be after it did its work.
+                    if case .app = cmd { repeats.noteAppTool() }
+                    if case .open(let name) = cmd { opened.append(name) }
+
                     let actionStart = Date()
                     do {
                         setActionMood(for: cmd)
-                        let outcome = try await executor.execute(
-                            cmd,
-                            mode: mode,
-                            table: scan.table,
-                            frameSize: frameSize,
-                            displayFrame: displayFrame
-                        )
+                        let outcome: String
+                        if case .wait(let ms) = cmd, mode.postsInput {
+                            outcome = try await waitForScreen(upTo: ms, since: actedAt)
+                        } else {
+                            if cmd.isActingCommand { actedAt = Date().timeIntervalSinceReferenceDate }
+                            outcome = try await executor.execute(
+                                cmd,
+                                mode: mode,
+                                table: scan.table,
+                                frameSize: frameSize,
+                                displayFrame: displayFrame
+                            )
+                        }
                         let ms = Int(Date().timeIntervalSince(actionStart) * 1000)
-                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "ok", durationMs: ms, detail: outcome)
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "ok", durationMs: ms, detail: cmd.logDetail(outcome))
                         liveSteps[stepIndex].status = .done
                         history.append("\(cmd.displaySummary) -> \(outcome)")
 
@@ -646,13 +687,14 @@ final class FreefallEngine: ObservableObject {
                                 didActThisTurn = true
                             }
                             if case .wait = cmd { waited = true }
+                            if isRead { readThisTurn = true; hasReadPrivateData = true }
                         }
                     } catch is CancellationError {
                         liveSteps[stepIndex].status = .skipped
                         throw CancellationError()
                     } catch {
                         let ms = Int(Date().timeIntervalSince(actionStart) * 1000)
-                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.displaySummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
+                        ActionLogger.shared.log(kind: "action", mode: mode, appName: scan.appName, summary: cmd.logSummary, status: "failed", durationMs: ms, detail: error.localizedDescription)
                         liveSteps[stepIndex].status = .failed
                         activeActionMood = .alert
                         settleActionMoodAfter(2.2)
@@ -672,24 +714,45 @@ final class FreefallEngine: ObservableObject {
 
             if needsFreshLook {
                 statusLine = "The screen kept changing, so I didn't click."
-                if turn == maxTurns {
+                if repeats.skippedClickThreeTurnsRunning() || turn == maxTurns {
                     onSpeak(statusLine ?? "")
                     return statusLine ?? ""
                 }
-            } else if !(didActThisTurn || waited) || mode == .guide || mode == .dryRun { // It waited in order to look again.
+            } else if !readThisTurn, !(didActThisTurn || waited) || mode == .guide || mode == .dryRun { // It waited in order to look again.
                 let summary = spokenLines.isEmpty
                     ? (statusLine ?? "Done.")
                     : spokenLines.joined(separator: "\n")
                 return summary
             }
 
-            // Brief settle pause before observing fresh frame for next turn
-            try await Task.sleep(for: .milliseconds(220))
+            // The next look must be of the result, not of the moment before it.
+            if didActThisTurn || needsFreshLook {
+                try await screenStream.settle(since: actedAt ?? Date().timeIntervalSinceReferenceDate)
+                let deadline = Date().addingTimeInterval(2.5)
+                while executor.isPageLoading(), Date() < deadline {
+                    try await Task.sleep(for: .milliseconds(60))
+                }
+            }
         }
 
-        let fallback = spokenLines.last ?? "Finished the steps I could see. Let me know if you want me to keep going."
+        let fallback = spokenLines.last ?? "I stopped after \(maxTurns) rounds. Tell me to keep going if it isn't finished."
         statusLine = fallback
         return fallback
+    }
+
+    /// A wait asked for by the model is a guess at how long something takes.
+    /// It ends early once that something has appeared and held still.
+    private func waitForScreen(upTo ms: Int, since acted: TimeInterval?) async throws -> String {
+        let start = Date()
+        let limit = Double(ms) / 1000
+        let quiet = ScreenSettle.quietForWait(ms: ms)
+        try await screenStream.settle(
+            since: acted ?? start.timeIntervalSinceReferenceDate, quiet: quiet, noChange: .infinity, timeout: limit
+        )
+        while executor.isPageLoading(), Date().timeIntervalSince(start) < limit {
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        return "Waited \(Int(Date().timeIntervalSince(start) * 1000))ms."
     }
 
     /// Beside the Stop button. "Press #55" reads like something for the user to do.

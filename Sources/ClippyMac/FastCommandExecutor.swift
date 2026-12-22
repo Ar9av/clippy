@@ -11,7 +11,13 @@ final class FastCommandExecutor {
     private let screenAwareness: ScreenAwarenessService
     private let typingService: ScreenTypingService
     private let guideOverlay: GuideOverlayController
+    let appTools = AppTools()
     private var liveAXElements: [Int: AXUIElement] = [:]
+    /// The web page in the last scan, if any.
+    private var webArea: AXUIElement?
+    private var askedForContent: Set<Int32> = []
+    /// Reading a slow app's controls stops here; what is nearest the window was read first.
+    private static let scanBudget: TimeInterval = 0.7
 
     init(
         screenAwareness: ScreenAwarenessService,
@@ -34,6 +40,7 @@ final class FastCommandExecutor {
         privateAppBundleID: String? = nil
     ) -> Scan {
         liveAXElements.removeAll()
+        webArea = nil
 
         let targetApp = ScreenAwarenessService.shared.commandTarget(privateAppBundleID: privateAppBundleID)
 
@@ -70,6 +77,7 @@ final class FastCommandExecutor {
         var collected: [(summary: ScreenElementSummary, ax: AXUIElement, overlay: Bool)] = []
         var queue: [(el: AXUIElement, overlay: Bool)] = [(appElement, false)]
         var visited = 0
+        let deadline = Date().addingTimeInterval(Self.scanBudget)
         let maxVisited = 1200
 
         let actionableRoles: Set<String> = [
@@ -80,25 +88,30 @@ final class FastCommandExecutor {
         ]
         let overlayRoles: Set<String> = ["AXMenu", "AXPopover", "AXSheet", "AXDialog"]
 
-        while !queue.isEmpty && visited < maxVisited && collected.count < 220 {
-            let current = queue.removeFirst()
+        while visited < queue.count && visited < maxVisited && collected.count < 220 && Date() < deadline {
+            let current = queue[visited]
             visited += 1
 
-            var roleRef: CFTypeRef?
-            AXUIElementCopyAttributeValue(current.el, kAXRoleAttribute as CFString, &roleRef)
-            let rawRole = (roleRef as? String) ?? ""
+            // Every call is a round trip to the app, so ask for things together.
+            let node = axValues(of: current.el, [kAXRoleAttribute, kAXChildrenAttribute])
+            let rawRole = node[0] as? String ?? ""
+            if rawRole == "AXWebArea", webArea == nil { webArea = current.el }
             let isOverlay = current.overlay || overlayRoles.contains(rawRole)
 
             if actionableRoles.contains(rawRole) {
-                if let frame = axFrame(of: current.el), frame.width >= 4, frame.height >= 4 {
-                    let enabled = axBool(of: current.el, attr: kAXEnabledAttribute as CFString) ?? true
-                    let focused = axBool(of: current.el, attr: kAXFocusedAttribute as CFString) ?? false
+                let details = axValues(of: current.el, [
+                    kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXSubroleAttribute,
+                    kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute
+                ])
+                if let frame = Self.rect(position: details[0], size: details[1]), frame.width >= 4, frame.height >= 4 {
+                    let enabled = details[2] as? Bool ?? true
+                    let focused = details[3] as? Bool ?? false
                     // Native password fields are an AXTextField with a secure subrole.
                     let secure = AutomationSafety.isSecureField(
-                        role: rawRole, subrole: axString(of: current.el, attr: kAXSubroleAttribute as CFString) ?? ""
+                        role: rawRole, subrole: details[4] as? String ?? ""
                     )
                     let cleanRole = secure ? "SecureTextField" : rawRole.replacingOccurrences(of: "AX", with: "")
-                    let label = axLabel(of: current.el) ?? cleanRole
+                    let label = Self.firstName(in: details[5...]) ?? cleanRole
                     let value = secure ? nil : axString(of: current.el, attr: kAXValueAttribute as CFString)
                     let summary = ScreenElementSummary(
                         id: UUID(),
@@ -114,9 +127,7 @@ final class FastCommandExecutor {
                 }
             }
 
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(current.el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement] {
+            if let children = node[1] as? [AXUIElement] {
                 // A closed menu has no size. Its items can't be used, and there
                 // are enough of them to crowd out the page.
                 if rawRole == "AXMenu", axFrame(of: current.el)?.isEmpty ?? true { continue }
@@ -166,6 +177,24 @@ final class FastCommandExecutor {
             elements: indexed
         )
         return (table, appName, windowTitle, pid)
+    }
+
+    /// Electron apps list the controls inside their windows only once asked.
+    /// True when this app was just asked, and so needs a moment before a scan.
+    func askForContent(pid: Int32) -> Bool {
+        guard pid > 0, askedForContent.insert(pid).inserted else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        let attribute = "AXManualAccessibility" as CFString
+        if axBool(of: app, attr: attribute) == true { return false }
+        return AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue) == .success
+    }
+
+    /// Whether the page in the last scan says it is still loading.
+    func isPageLoading() -> Bool {
+        guard let webArea else { return false }
+        AXUIElementSetMessagingTimeout(webArea, 0.1)
+        return axBool(of: webArea, attr: "AXLoaded" as CFString) == false
     }
 
     /// Where `command` will land, in global top-left points. Nil when it has
@@ -313,6 +342,33 @@ final class FastCommandExecutor {
         )
     }
 
+    /// Everything multi-line text might land in, by name, so a terminal among
+    /// them is noticed. Empty for anything else.
+    func typingDestinations(for command: FreefallCommand, mode: ExecutionMode, pid: Int32) -> [String] {
+        switch command {
+        case .type(let text), .typeElement(_, let text):
+            guard text.contains(where: \.isNewline) else { return [] }
+        default:
+            return []
+        }
+        var apps = [NSRunningApplication(processIdentifier: pid)]
+        var names: [String?] = []
+        if mode != .background { // Real typing goes to the last field used, or the active app.
+            apps.append(NSWorkspace.shared.frontmostApplication)
+            names.append(typingService.targetDescription)
+        }
+        for app in apps.compactMap({ $0 }) where app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            names += [app.localizedName, app.bundleIdentifier]
+            // An editor's own terminal pane says so in its label.
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(element, 0.25)
+            var focused: CFTypeRef?
+            AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused)
+            if let focused { names.append(axLabel(of: focused as! AXUIElement)) }
+        }
+        return names.compactMap { $0 }
+    }
+
     private nonisolated static func screenPoint(
         _ x: Double, _ y: Double, frameSize: CGSize, displayFrame: CGRect
     ) -> CGPoint {
@@ -358,6 +414,8 @@ final class FastCommandExecutor {
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(ms))
             return "Waited \(ms)ms."
+        case .app(let call) where call.isRead:
+            return try await appTools.run(call)
         case .clearOverlay:
             guideOverlay.clear()
             return "Cleared overlay."
@@ -414,6 +472,9 @@ final class FastCommandExecutor {
 
         // Acting modes: .background and .drive
         switch command {
+        case .app(let call):
+            return try await appTools.run(call)
+
         case .open(let target):
             return try openTarget(target, bringForward: mode == .drive)
 
@@ -463,12 +524,15 @@ final class FastCommandExecutor {
             }
             if let ax = liveAXElements[index] {
                 AXUIElementSetAttributeValue(ax, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                if AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
-                    return "Typed into “\(el.label)”."
+                for attribute in [kAXValueAttribute, kAXSelectedTextAttribute] {
+                    switch await write(text, to: attribute, of: ax) {
+                    case .landed: return "Typed into “\(el.label)”."
+                    case .unknown: return "Typed into “\(el.label)”, but it doesn't say what it contains, so check it."
+                    case .alreadyThere: return "“\(el.label)” already contains exactly that, so nothing was typed."
+                    case .ignored: continue
+                    }
                 }
-                if AXUIElementSetAttributeValue(ax, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
-                    return "Typed into “\(el.label)”."
-                }
+                try Task.checkCancellation()
             }
             if mode == .drive {
                 postTaggedClick(at: el.center, button: .left, count: 1)
@@ -483,7 +547,7 @@ final class FastCommandExecutor {
                 guard let pid = table?.pid, pid > 0 else {
                     throw ScreenAwarenessError.noExternalApp
                 }
-                guard typeInBackground(text, targetPID: pid) else {
+                guard await typeInBackground(text, targetPID: pid) else {
                     throw ScreenAwarenessError.textNotAccepted(table?.appName ?? "target app")
                 }
                 return "Typed “\(text)” in \(table?.appName ?? "target app")."
@@ -537,7 +601,7 @@ final class FastCommandExecutor {
         case .drag(let x1, let y1, let x2, let y2):
             let p1 = screenPoint(px: x1, py: y1)
             let p2 = screenPoint(px: x2, py: y2)
-            postTaggedDrag(from: p1, to: p2)
+            await postTaggedDrag(from: p1, to: p2)
             return command.displaySummary
 
         case .scroll(let x, let y, let dx, let dy):
@@ -661,21 +725,26 @@ final class FastCommandExecutor {
         }
     }
 
-    private func postTaggedDrag(from p1: CGPoint, to p2: CGPoint) {
-        let steps = 8
+    /// Slow enough for apps to notice the drag start and follow it.
+    private func postTaggedDrag(from p1: CGPoint, to p2: CGPoint) async {
+        let steps = 15
+        var last = p1
         if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) {
             down.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
             down.post(tap: .cghidEventTap)
         }
         for i in 1...steps {
+            try? await Task.sleep(for: .milliseconds(12))
+            if Task.isCancelled { break } // The button is still released below.
             let t = CGFloat(i) / CGFloat(steps)
             let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
+            last = pt
             if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
                 drag.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
                 drag.post(tap: .cghidEventTap)
             }
         }
-        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: last, mouseButton: .left) {
             up.setIntegerValueField(.eventSourceUserData, value: InjectedEventTag.value)
             up.post(tap: .cghidEventTap)
         }
@@ -753,7 +822,7 @@ final class FastCommandExecutor {
 
     /// Types into `targetPID` purely via Accessibility without activating or
     /// touching any other app (never falls back to the frontmost app).
-    private func typeInBackground(_ text: String, targetPID: Int32) -> Bool {
+    private func typeInBackground(_ text: String, targetPID: Int32) async -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let appEl = AXUIElementCreateApplication(targetPID)
         AXUIElementSetMessagingTimeout(appEl, 0.35)
@@ -763,7 +832,7 @@ final class FastCommandExecutor {
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focused = focusedRef {
             let el = focused as! AXUIElement
-            if writeTextViaAX(text, into: el) {
+            if await writeTextViaAX(text, into: el) {
                 return true
             }
         }
@@ -779,12 +848,12 @@ final class FastCommandExecutor {
         }
         guard let rootWin = windowRef else { return false }
         if let editable = findFirstEditableElement(in: rootWin as! AXUIElement) {
-            return writeTextViaAX(text, into: editable)
+            return await writeTextViaAX(text, into: editable)
         }
         return false
     }
 
-    private func writeTextViaAX(_ text: String, into element: AXUIElement) -> Bool {
+    private func writeTextViaAX(_ text: String, into element: AXUIElement) async -> Bool {
         let role = axString(of: element, attr: kAXRoleAttribute as CFString) ?? ""
         let subrole = axString(of: element, attr: kAXSubroleAttribute as CFString) ?? ""
         guard !AutomationSafety.isSecureField(role: role, subrole: subrole) else { return false }
@@ -792,12 +861,37 @@ final class FastCommandExecutor {
         let editableRoles: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"]
         guard editableRoles.contains(role) else { return false }
 
-        if AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
-            return true
-        }
         let existing = axString(of: element, attr: kAXValueAttribute as CFString) ?? ""
-        let updated = existing + text
-        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, updated as CFTypeRef) == .success
+        if await write(text, to: kAXSelectedTextAttribute, of: element) != .ignored { return true }
+        return await write(existing + text, to: kAXValueAttribute, of: element) != .ignored
+    }
+
+    enum WriteResult { case landed, ignored, unknown, alreadyThere }
+
+    /// Writes, then reads the field back: Chrome reports success for things
+    /// it did not do. Browsers apply a write a moment later, so it asks again
+    /// before giving up, or the next attempt would type it twice.
+    private func write(_ text: String, to attribute: String, of element: AXUIElement) async -> WriteResult {
+        // Writing it again would change nothing, which looks like a write that
+        // was ignored, and the next attempt would add a second copy.
+        if axString(of: element, attr: attribute as CFString) == text { return .alreadyThere }
+        let before = axString(of: element, attr: kAXValueAttribute as CFString)
+        guard AXUIElementSetAttributeValue(element, attribute as CFString, text as CFTypeRef) == .success else { return .ignored }
+        var result = WriteResult.ignored
+        for attempt in 0..<8 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(40)) }
+            let after = axString(of: element, attr: kAXValueAttribute as CFString)
+            result = Self.writeResult(before: before, after: after)
+            if result != .ignored || Task.isCancelled { break }
+        }
+        return result
+    }
+
+    /// A field may reformat what it is given, such as a phone number, so any
+    /// change counts. Containing the text doesn't: it may have been there before.
+    nonisolated static func writeResult(before: String?, after: String?) -> WriteResult {
+        guard let after else { return .unknown }
+        return after != before ?? "" ? .landed : .ignored
     }
 
     private func findFirstEditableElement(in root: AXUIElement) -> AXUIElement? {
@@ -884,6 +978,32 @@ final class FastCommandExecutor {
     }
 
     // MARK: - AX Attribute Helpers
+
+    /// Several attributes in one round trip, in order; nil where there is none.
+    private func axValues(of element: AXUIElement, _ names: [String]) -> [AnyObject?] {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let found = values as? [AnyObject], found.count == names.count else {
+            return [AnyObject?](repeating: nil, count: names.count)
+        }
+        return found.map { value in
+            // A missing attribute comes back as an AXValue holding the error.
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError { return nil }
+            return value
+        }
+    }
+
+    private static func rect(position: AnyObject?, size: AnyObject?) -> CGRect? {
+        guard let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        AXValueGetValue(position as! AXValue, .cgPoint, &rect.origin)
+        AXValueGetValue(size as! AXValue, .cgSize, &rect.size)
+        return rect
+    }
+
+    private static func firstName(in values: ArraySlice<AnyObject?>) -> String? {
+        values.lazy.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+    }
 
     private func axString(of element: AXUIElement, attr: CFString) -> String? {
         var ref: CFTypeRef?

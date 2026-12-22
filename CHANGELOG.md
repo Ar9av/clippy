@@ -50,11 +50,23 @@ loosely — this is pre-1.0, so the minor number moves when behaviour changes.
 - A menu bar icon, and **⌥⇧Space** to ask Clippy something from any app.
 - Setup explains what leaves your Mac, asks what Clippy may do and offers a
   practice click. New installs start in Dry-run; existing ones are unchanged.
+- Clippy can use Calendar, Reminders, Contacts, Notes, Mail drafts, Music and
+  Shortcuts directly instead of through the screen. It asks before creating or
+  running anything, and macOS asks before Clippy may see each kind of data.
+- Clippy types without asking, several lines included, except several lines into
+  a terminal. **Ask before typing** in Settings brings the question back.
+- After reading personal data, Clippy asks before opening a link or pressing
+  Return, even in an address bar or search field.
 - Open at login, a manual or daily update check (off by default), and
   **Copy a report** for bug reports.
 
 ### Fixed
 
+- A crash when a key or mouse event arrived after the safety monitor was gone.
+- Clippy no longer reports typing as done because the field already held the text.
+- Clippy stops after three turns in a row in which the screen changed before it
+  could click.
+- Logs say how long a request was, not what it said.
 - The **Copy** button on replies is back; a redesign had disconnected it.
 - **Stop** in the action list now cancels the task, and Stop also ends
   instant commands.

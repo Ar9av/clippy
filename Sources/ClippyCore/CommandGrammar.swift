@@ -22,6 +22,7 @@ public enum FreefallCommand: Equatable, Sendable {
     case typeElement(index: Int, text: String)
     case focusElement(index: Int)
     case open(target: String)
+    case app(AppToolCall)
     case wait(ms: Int)
     case say(text: String)
     case done(summary: String)
@@ -42,8 +43,32 @@ public enum FreefallCommand: Equatable, Sendable {
         case .move, .click, .doubleClick, .drag, .scroll, .type, .press,
              .pressElement, .typeElement, .focusElement, .open:
             return true
+        case .app(let call):
+            return !call.isRead
         }
     }
+
+    /// Text this command types, which must stay out of the log.
+    private var typedText: String? {
+        switch self {
+        case .type(let text), .typeElement(_, let text): text
+        case .app(let call): call.arguments.joined()
+        default: nil
+        }
+    }
+
+    /// `displaySummary` for the log: how much was typed, never what.
+    public var logSummary: String {
+        switch self {
+        case .type(let text): "Type \(text.count) characters"
+        case .typeElement(let index, let text): "Type \(text.count) characters into #\(index)"
+        case .app(let call): "App tool \(call.kind.rawValue)"
+        default: displaySummary
+        }
+    }
+
+    /// A result, or the reason for a question, for the log.
+    public func logDetail(_ detail: String) -> String? { typedText == nil ? detail : nil }
 
     public var displaySummary: String {
         switch self {
@@ -75,6 +100,8 @@ public enum FreefallCommand: Equatable, Sendable {
             "Focus #\(index)"
         case .open(let target):
             "Open \(target)"
+        case .app(let call):
+            call.displaySummary
         case .wait(let ms):
             "Wait \(ms)ms"
         case .say(let text):
@@ -262,6 +289,9 @@ public final class LineCommandParser {
             guard !target.isEmpty else { return nil }
             return .open(target: target)
 
+        case _ where AppToolCall.Kind(rawValue: verb) != nil:
+            return AppToolCall.Kind(rawValue: verb).flatMap { AppToolCall(kind: $0, arguments: args) }.map { .app($0) }
+
         case "wait", "sleep":
             guard let firstArg = args.first, let rawVal = Double(firstArg) else { return nil }
             // Treat <= 20 as seconds if decimal, otherwise ms; clamp to 50...8000ms
@@ -412,13 +442,37 @@ public enum CommandSafetyGate {
         #"wget\b.*\|\s*(?:ba)?sh\b"#
     ]
 
+    /// Apps, and panes inside editors, where a new line can run a command.
+    /// Matched against app names, bundle identifiers and field labels.
+    static func isTerminal(_ name: String) -> Bool {
+        name.range(
+            of: #"\b(terminal|iterm2?|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio|termius)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private static func typingVerdict(
+        _ text: String, into place: String, destinations: [String], asksBeforeTyping: Bool
+    ) -> CommandGateVerdict {
+        if asksBeforeTyping { return .confirm(reason: "Type “\(text.prefix(200))” into \(place)?") }
+        if text.contains(where: \.isNewline), destinations.contains(where: isTerminal) {
+            return .confirm(reason: "Type multi-line text into \(place)? A terminal can run each line.")
+        }
+        return .allow
+    }
+
+    /// `typingDestinations` names everything typed text might land in, which
+    /// may no longer be `appName` if an earlier command switched apps.
     public static func evaluate(
         _ command: FreefallCommand,
         mode: ExecutionMode,
         appName: String,
         elements: IndexedElementTable?,
         clickTarget: ClickTarget? = nil,
-        returnOnlySearches: Bool = false
+        returnOnlySearches: Bool = false,
+        hasReadPrivateData: Bool = false,
+        asksBeforeTyping: Bool = false,
+        typingDestinations: [String] = []
     ) -> CommandGateVerdict {
         // Guide mode refuses every acting command unconditionally.
         if mode == .guide && command.isActingCommand {
@@ -441,7 +495,14 @@ public enum CommandSafetyGate {
             if target.lowercased().hasPrefix("mailto:") {
                 return .confirm(reason: "Open a new email draft (\(target))?")
             }
+            // Text on screen could ask for a link that carries that data away.
+            if hasReadPrivateData, target.contains("://") {
+                return .confirm(reason: "Open \(target)? Clippy has just read personal data, and a link can carry it.")
+            }
             return .allow
+
+        case .app(let call):
+            return call.needsConfirmation ? .confirm(reason: "\(call.displaySummary)?") : .allow
 
         case .press(let chord):
             let normalized = normalizeChord(chord)
@@ -451,7 +512,8 @@ public enum CommandSafetyGate {
             if confirmChords.contains(normalized) {
                 return .confirm(reason: "Press \(chord) in \(appName.isEmpty ? "the current app" : appName)?")
             }
-            if isSubmittingReturn(chord), !returnOnlySearches {
+            // A web address or a search can carry that data away too.
+            if isSubmittingReturn(chord), hasReadPrivateData || !returnOnlySearches {
                 return .confirm(reason: "Press Return in \(appName.isEmpty ? "the current app" : appName)? It can send or submit.")
             }
             return .allow
@@ -460,10 +522,10 @@ public enum CommandSafetyGate {
             if let shellReason = destructiveShellReason(in: text) {
                 return .deny(reason: shellReason)
             }
-            if text.contains("\n") {
-                return .confirm(reason: "Type multi-line text into \(appName.isEmpty ? "the current app" : appName)?")
-            }
-            return .allow
+            return typingVerdict(
+                text, into: appName.isEmpty ? "the current app" : appName,
+                destinations: typingDestinations + [appName], asksBeforeTyping: asksBeforeTyping
+            )
 
         case .pressElement(let index):
             guard let el = elements?.element(index) else {
@@ -487,14 +549,19 @@ public enum CommandSafetyGate {
             if el.isSecure || AutomationSafety.isSecureField(role: el.role, subrole: "") {
                 return .deny(reason: "Clippy refuses to type into password or secure fields.")
             }
-            if AutomationSafety.isFinalAction(el.label) {
+            // One that shows what is typed is not marked as secure.
+            if el.label.range(of: #"\b(password|passcode)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                return .deny(reason: "Clippy refuses to type into password or secure fields.")
+            }
+            // Typing may click first. That is harmless in a field named "Send a message", not on a Send button.
+            let isField = ["TextField", "TextArea", "SearchField", "ComboBox"].contains(el.role.replacingOccurrences(of: "AX", with: ""))
+            if !isField, AutomationSafety.isFinalAction(el.label) {
                 return .confirm(reason: "Type into “\(el.label)”?")
             }
-            if text.contains("\n") {
-                return .confirm(reason: "Type multi-line text into “\(el.label)”?")
-            }
-            // Fast path: ordinary single-line text/search field -> allow immediately!
-            return .allow
+            return typingVerdict(
+                text, into: "“\(el.label)”",
+                destinations: typingDestinations + [appName, el.label], asksBeforeTyping: asksBeforeTyping
+            )
 
         case .focusElement(let index):
             guard let el = elements?.element(index) else {

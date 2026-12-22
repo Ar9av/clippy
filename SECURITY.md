@@ -35,6 +35,8 @@ stored chat history and memory, off the machine.
 - **Screenshots and accessibility scans** are sent to whichever provider you
   configured, for the request that needed them, and are not retained by the app
   afterwards. Requests that don't need the screen don't capture it.
+- **Calendar, reminders, contacts and notes** are read only when a request needs
+  them and macOS has allowed it. What is found goes to that same provider.
 - **API keys** live in the macOS Keychain, never in app preferences.
 - **Chat history and memory** are stored locally in the app's support
   directory. Everything Clippy has remembered is listed verbatim in

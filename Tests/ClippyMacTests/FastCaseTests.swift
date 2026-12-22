@@ -54,6 +54,64 @@ final class FastCaseTests: XCTestCase {
         XCTAssertFalse(guarded.changedNothing)
     }
 
+    func testAnAppToolIsNeverSaidToHaveDoneNothing() {
+        var guarded = RepeatGuard()
+        for usesTool in [true, false] {
+            guarded.beginTurn(controls: 1, picture: 1)
+            _ = guarded.completesThirdRepeat("\(usesTool)", onControl: false)
+            if usesTool { guarded.noteAppTool() }
+            var next = guarded
+            next.beginTurn(controls: 1, picture: 1)
+            XCTAssertEqual(next.changedNothing, !usesTool)
+        }
+    }
+
+    func testThreeSkippedClicksRunningStop() {
+        /// Whether each turn stops, given which turns skipped a click.
+        func stops(_ skipped: [Bool]) -> [Bool] {
+            var guarded = RepeatGuard()
+            return skipped.enumerated().map { turn, skips in
+                guarded.beginTurn(controls: turn, picture: turn)
+                return skips && guarded.skippedClickThreeTurnsRunning()
+            }
+        }
+        XCTAssertEqual(stops([true, true, true]), [false, false, true])
+        XCTAssertEqual(stops([true, true, false, true, true, true]), [false, false, false, false, false, true])
+    }
+
+    func testRepeatsOfTwoTurnsAreNoticed() {
+        var guarded = RepeatGuard()
+        for turn in 0..<5 {
+            guarded.beginTurn(controls: turn % 2, picture: 0)
+            XCTAssertEqual(guarded.isStuck, turn == 4)
+            XCTAssertEqual(guarded.completesThirdRepeat("click \(turn % 2)", onControl: true), turn == 4)
+        }
+    }
+
+    func testTheScreenSettlesOnceItHasChangedAndHeldStill() {
+        XCTAssertFalse(ScreenSettle.isSettled(since: 10, lastChange: 9, now: 10.2))
+        XCTAssertTrue(ScreenSettle.isSettled(since: 10, lastChange: 9, now: 10.4), "nothing happened")
+        XCTAssertFalse(ScreenSettle.isSettled(since: 10, lastChange: 10.35, now: 10.4), "still moving")
+        XCTAssertTrue(ScreenSettle.isSettled(since: 10, lastChange: 10.2, now: 10.4))
+    }
+
+    func testAppToolLinesAreCheckedAsTheyAreRead() {
+        func tool(_ line: String) -> AppToolCall? {
+            guard case .app(let call)? = LineCommandParser().parseLine(line) else { return nil }
+            return call
+        }
+        let event = tool(#"add_event "Lunch" "2026-12-22T12:00" "2026-12-22T13:00" "Cafe""#)
+        XCTAssertEqual(event?.kind, .addEvent)
+        XCTAssertEqual(event?.needsConfirmation, true)
+        XCTAssertNil(tool(#"add_event "Lunch" "2026-12-22T13:00" "2026-12-22T12:00""#), "ends before it starts")
+        XCTAssertNil(tool(#"calendar "today" "tomorrow""#))
+        XCTAssertEqual(tool(#"calendar "2026-12-22" "2026-12-23""#)?.needsConfirmation, false)
+        XCTAssertNil(tool("music louder"))
+        XCTAssertFalse(FreefallCommand.app(event!).logSummary.contains("Lunch"))
+        XCTAssertTrue(AppToolCall.isWanted(for: "Remind me to call Sam"))
+        XCTAssertFalse(AppToolCall.isWanted(for: "What does this note mean?"))
+    }
+
     func testNotesReachOnlyTheirOwnApp() {
         var notes = AppNote.adding(" Sign off with\nBest, Sam ", bundleID: "mail", appName: "Mail", to: [])
         XCTAssertEqual(notes.first?.text, "Sign off with Best, Sam")

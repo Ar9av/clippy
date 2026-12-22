@@ -351,7 +351,7 @@ final class ContinuousVoiceListener: ObservableObject {
                 characterName: self.characterName(),
                 requireWakeWord: self.requireWakeWord()
             ) else { return }
-            ActionLogger.shared.log(kind: "voice_utterance", summary: command, status: "ok")
+            ActionLogger.shared.log(kind: "voice_utterance", summary: "\(command.count) characters", status: "ok")
             self.onUtterance?(command)
         }
     }

@@ -10,7 +10,7 @@ import Foundation
 @MainActor
 final class GlobalSafetyMonitor {
     private let killSwitch = SafetyKillSwitch()
-    private var eventTap: CFMachPort?
+    private(set) var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var localKeyMonitor: Any?
 
@@ -26,6 +26,14 @@ final class GlobalSafetyMonitor {
     var tolerance: PointerTolerance {
         get { killSwitch.tolerance }
         set { killSwitch.tolerance = newValue }
+    }
+
+    /// The tap holds a plain pointer to this object, and the run loop keeps the
+    /// tap alive, so the next key or mouse event would land in freed memory.
+    deinit {
+        if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
+        if let eventTap { CFMachPortInvalidate(eventTap) }
+        if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
     }
 
     func start() {
@@ -87,7 +95,7 @@ final class GlobalSafetyMonitor {
             runLoopSource = nil
         }
         if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
             eventTap = nil
         }
         if let localKeyMonitor {

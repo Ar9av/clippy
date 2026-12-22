@@ -27,7 +27,13 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Clippy uses System Events only to paste generated text into the field you selected.</string>
+	<string>Clippy uses System Events to paste text into the field you selected, Notes to find and add notes, and Music to control playback, only when you ask.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Clippy reads your calendar and adds events only when you ask it to.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Clippy looks up phone numbers and email addresses in your contacts only when you ask it to.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Clippy reads your reminders and adds new ones only when you ask it to.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Clippy uses the microphone only when you choose to dictate a message.</string>
 	<key>NSScreenCaptureUsageDescription</key>

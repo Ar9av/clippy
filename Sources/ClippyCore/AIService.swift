@@ -727,7 +727,15 @@ public enum AIService {
         guard let executable = findExecutable(named: "claude") else {
             throw ClippyError.missingCLI("Claude Code")
         }
-        var arguments = ["-p", prompt, "--output-format", "text"]
+        // Clippy only wants an answer. Without this the CLI also starts every
+        // MCP server, hook and plugin the user has set up for coding, and could
+        // use them on the word of whatever is on screen. Skipping them took a
+        // call from about 15 seconds to 2 on one well-equipped Mac.
+        var arguments = [
+            "-p", "--output-format", "text", "--restricted", "--strict-mcp-config",
+            "--disable-slash-commands", "--no-session-persistence"
+        ]
+        arguments += attachments.isEmpty ? ["--tools", ""] : ["--tools", "Read", "--allowedTools", "Read"]
         arguments += modelArguments("--model", model)
         // Attachments are handed to this CLI as paths for it to open itself,
         // and they live outside its working directory — screenshots in
@@ -740,11 +748,16 @@ public enum AIService {
         for directory in attachmentDirectories(attachments) {
             arguments.append(contentsOf: ["--add-dir", directory])
         }
+        // On stdin, because other programs can read a process's arguments.
         let result = try await runProcess(
             executable: executable,
             arguments: arguments,
-            currentDirectory: FileManager.default.temporaryDirectory
+            currentDirectory: FileManager.default.temporaryDirectory,
+            standardInput: Data(prompt.utf8)
         )
+        if result.status != 0, (result.error + result.output).contains("unknown option") {
+            throw ClippyError.processFailed("This Claude Code is too old for Clippy to run safely. Update it with `claude update`.")
+        }
         return try checkedOutput(result)
     }
 

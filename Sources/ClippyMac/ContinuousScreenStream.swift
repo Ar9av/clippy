@@ -25,12 +25,14 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     private let lock = NSLock()
     private let gate = FrameGate(gridWidth: 256, gridHeight: 160, lumaThreshold: 6, heartbeatInterval: 1.0)
-    private let history = FrameHistory(maxEntries: 32, staleAgeSeconds: 1.5, staleRadiusPixels: 48)
+    private let history = FrameHistory(staleAgeSeconds: 1.5, staleRadiusPixels: 48)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let sampleQueue = DispatchQueue(label: "com.ar9av.clippy.screenstream", qos: .userInitiated)
 
     private var stream: SCStream?
+    private var configuration: SCStreamConfiguration?
     private var latest: CapturedFrame?
+    private var lastChange: TimeInterval?
     private var displayFrame: CGRect = .zero
     private var isRunning = false
     private var privateAppBundleID: String?
@@ -99,7 +101,7 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
             let scale = min(1.0, maxEdge / max(CGFloat(display.width), CGFloat(display.height)))
             config.width = max(2, Int((CGFloat(display.width) * scale).rounded()) & ~1)
             config.height = max(2, Int((CGFloat(display.height) * scale).rounded()) & ~1)
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 4) // 4 FPS like Freefall
+            config.minimumFrameInterval = Self.idleInterval
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = true
             config.queueDepth = 3
@@ -109,6 +111,8 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
             // Before capture starts, so every frame is stamped with its own scope.
             lock.withLock {
                 self.stream = newStream
+                self.configuration = config
+                self.lastChange = nil
                 self.displayFrame = display.frame
                 self.privateAppBundleID = privateAppBundleID
                 self.latest = nil
@@ -133,6 +137,39 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
 
         if let existing {
             try? await existing.stopCapture()
+        }
+    }
+
+    private static let idleInterval = CMTime(value: 1, timescale: 4) // 4 FPS like Freefall
+    private static let workingInterval = CMTime(value: 1, timescale: 15)
+
+    /// Watches closely while a task runs, to see at once when the screen has
+    /// settled, and only now and then the rest of the time.
+    func setWorking(_ working: Bool) async {
+        let (stream, configuration) = lock.withLock { (self.stream, self.configuration) }
+        guard let stream, let configuration else { return }
+        configuration.minimumFrameInterval = working ? Self.workingInterval : Self.idleInterval
+        try? await stream.updateConfiguration(configuration)
+    }
+
+    /// Waits until the screen has reacted to something done at `start` and
+    /// stopped moving, or `timeout` has passed (a video never stops).
+    func settle(
+        since start: TimeInterval, quiet: TimeInterval = 0.15, noChange: TimeInterval = 0.3, timeout: TimeInterval = 0.9
+    ) async throws {
+        let deadline = Date().timeIntervalSinceReferenceDate + timeout
+        while true {
+            try Task.checkCancellation()
+            let now = Date().timeIntervalSinceReferenceDate
+            let (watching, changed) = lock.withLock { (isRunning, lastChange) }
+            if now >= deadline || ScreenSettle.isSettled(
+                since: start, lastChange: changed, now: now, quiet: quiet, noChange: noChange
+            ) {
+                // Nobody was watching, so the kept frame may be from before.
+                if !watching { lock.withLock { latest = nil } }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(30))
         }
     }
 
@@ -223,7 +260,10 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let now = Date().timeIntervalSinceReferenceDate
+        // When the screen looked like this, not when the frame got here.
+        let shownAt = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let age = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), shownAt).seconds
+        let now = Date().timeIntervalSinceReferenceDate - (age.isFinite ? min(max(age, 0), 1) : 0)
 
         let eval = gate.evaluateBGRA(
             bytes: baseAddress.assumingMemoryBound(to: UInt8.self),
@@ -246,6 +286,7 @@ final class ContinuousScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
         let frameRect = displayFrame
         history.record(timestamp: now, changedRect: eval.changedRect)
+        if eval.changedRect != nil { lastChange = now }
         latest = CapturedFrame(
             jpegData: jpeg,
             pixelSize: CGSize(width: width, height: height),

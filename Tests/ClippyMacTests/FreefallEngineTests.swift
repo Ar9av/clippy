@@ -203,6 +203,66 @@ final class FreefallEngineTests: XCTestCase {
         for chord in ["shift+return", "alt+enter", "tab", "escape"] { XCTAssertFalse(asks(chord), chord) }
         XCTAssertFalse(asks("return", searching: true))
         XCTAssertTrue(asks("cmd+return", searching: true))
+        // What was read could be carried away in the address.
+        XCTAssertNotEqual(CommandSafetyGate.evaluate(
+            .press(chord: "return"), mode: .drive, appName: "Safari", elements: nil,
+            returnOnlySearches: true, hasReadPrivateData: true
+        ), .allow)
+    }
+
+    func testTypingAsksOnlyForLinesInATerminalOrWhenWanted() {
+        let labels = [("TextArea", "Send a message"), ("Button", "Send"), ("TextField", "Password"), ("TextArea", "Terminal 1, zsh")]
+        let table = IndexedElementTable(generation: 1, appName: "App", pid: 1, elements: labels.enumerated().map { offset, item in
+            IndexedElement(id: offset + 1, label: item.1, role: item.0, frame: CGRect(x: 0, y: 0, width: 90, height: 20), enabled: true)
+        })
+        func verdict(_ text: String, field: Int? = nil, app: String = "Slack", into: [String] = [], asks: Bool = false) -> String {
+            let command = field.map { FreefallCommand.typeElement(index: $0, text: text) } ?? .type(text: text)
+            switch CommandSafetyGate.evaluate(
+                command, mode: .drive, appName: app, elements: table, asksBeforeTyping: asks, typingDestinations: into
+            ) {
+            case .allow: return "allow"
+            case .confirm: return "confirm"
+            case .deny: return "deny"
+            }
+        }
+        XCTAssertEqual(verdict("a\nb"), "allow")
+        XCTAssertEqual(verdict("a\nb", field: 1), "allow")
+        XCTAssertEqual(verdict("a", field: 2), "confirm", "typing there may click it")
+        XCTAssertEqual(verdict("a", field: 3), "deny")
+        XCTAssertEqual(verdict("a\nb", field: 4), "confirm")
+        for app in ["Terminal", "iTerm2", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "Ghostty"] {
+            XCTAssertEqual(verdict("a\nb", app: app), "confirm", app)
+            XCTAssertEqual(verdict("a\r\nb", into: [app]), "confirm", app)
+            XCTAssertEqual(verdict("ls", app: app), "allow", app)
+        }
+        XCTAssertEqual(verdict("a", asks: true), "confirm")
+        XCTAssertEqual(verdict("a", field: 1, asks: true), "confirm")
+        XCTAssertEqual(verdict("a", field: 3, asks: true), "deny")
+        XCTAssertEqual(verdict("a\nsudo rm x"), "deny")
+    }
+
+    func testAWriteCountsOnlyIfTheFieldChanged() {
+        XCTAssertEqual(FastCommandExecutor.writeResult(before: "say hello", after: "say hello"), .ignored)
+        XCTAssertEqual(FastCommandExecutor.writeResult(before: "", after: "(555) 010-0000"), .landed)
+        XCTAssertEqual(FastCommandExecutor.writeResult(before: nil, after: ""), .ignored)
+        XCTAssertEqual(FastCommandExecutor.writeResult(before: "a", after: nil), .unknown)
+    }
+
+    @MainActor func testScriptTextStartingWithADashStaysText() async throws {
+        let tools = AppTools()
+        for text in ["-e", "-e return 1", #"-ereturn "ran""#, "-l", "--"] {
+            let result = try await tools.script("return item 1 of argv", [text])
+            XCTAssertEqual(result, text)
+        }
+    }
+
+    @MainActor func testTheSafetyMonitorTakesItsEventTapWithIt() throws {
+        var monitor: GlobalSafetyMonitor? = GlobalSafetyMonitor()
+        monitor?.start()
+        guard let tap = monitor?.eventTap else { throw XCTSkip("Needs Input Monitoring") }
+        XCTAssertTrue(CFMachPortIsValid(tap))
+        monitor = nil
+        XCTAssertFalse(CFMachPortIsValid(tap), "the next event would reach freed memory")
     }
 
     @MainActor

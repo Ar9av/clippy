@@ -99,7 +99,7 @@ struct FreefallModeBar: View {
 }
 
 /// Windows 98 10-second countdown confirmation banner for consequential actions
-/// (Send, Delete, Quit, Pay, multi-line type, etc.). Timeout defaults to Cancel.
+/// (Send, Delete, Quit, Pay, etc.). Timeout defaults to Cancel.
 struct FreefallConfirmationBanner: View {
     @ObservedObject var freefall: FreefallEngine
 
@@ -200,6 +200,7 @@ struct FreefallLiveStepsBanner: View {
 /// Windows 98 Settings section for Freefall-style execution modes, continuous
 /// screen capture, pointer takeover tolerance, and Private App Mode.
 struct FreefallSettingsSection: View {
+    @AppStorage(FreefallEngine.asksBeforeTypingKey) private var asksBeforeTyping = false
     @AppStorage(ActionLogger.savesScreenshotsKey) private var savesScreenshots = false
     @EnvironmentObject private var viewModel: ChatViewModel
 
@@ -263,6 +264,11 @@ struct FreefallSettingsSection: View {
 
                 Toggle("Allow Drive mode (real mouse & keyboard control)", isOn: $viewModel.allowDriveMode)
                 Text("In Drive and Dry-run modes, touching the mouse or keyboard pauses Clippy immediately. In every mode, pressing Esc twice within 1 second stops everything.")
+                    .font(RetroPalette.font(10))
+                    .foregroundStyle(RetroPalette.disabledText)
+
+                Toggle("Ask before typing", isOn: $asksBeforeTyping)
+                Text("When off, \(viewModel.character.title) types without asking, except for several lines into a terminal. Either way it asks before a Return that could send something, and never types into password fields.")
                     .font(RetroPalette.font(10))
                     .foregroundStyle(RetroPalette.disabledText)
 

@@ -653,7 +653,8 @@ final class ScreenTypingService {
             return
         }
 
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
+        // As key presses, a new line is Return, which can send a message.
+        guard !text.contains(where: \.isNewline), let source = CGEventSource(stateID: .hidSystemState) else {
             throw ScreenTypingError.unsupportedField
         }
         let units = Array(text.utf16)
